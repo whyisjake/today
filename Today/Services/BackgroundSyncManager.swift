@@ -111,17 +111,31 @@ class BackgroundSyncManager: ObservableObject {
 
     /// Perform the actual background sync
     /// Parsing and insertion run entirely off the main thread via BackgroundFeedSync
-    private func performBackgroundSync() async {
-        // Atomically check-and-set isSyncInProgress in a single MainActor hop to prevent
-        // two concurrent callers from both passing the guard before either sets the flag.
-        let started = await MainActor.run { () -> Bool in
-            guard !isSyncInProgress else { return false }
-            isSyncInProgress = true
-            return true
-        }
-        guard started else { return }
+    /// Internal rather than private so `BackgroundSyncManagerTests` can drive it directly and
+    /// assert the flag is released on every exit path.
+    func performBackgroundSync() async {
+        // Check-and-set with no suspension point in between, so two concurrent callers can
+        // never both pass the guard. This method is main-actor isolated (the whole type is,
+        // under SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor), which is what makes the flag —
+        // declared @MainActor — reachable directly here.
+        guard !isSyncInProgress else { return }
+        isSyncInProgress = true
 
-        guard let container = modelContainer else { return }
+        // Released on *every* exit path, and only by the caller that claimed it. The defer
+        // sits after the guard above for that reason: a caller turned away by the overlap
+        // guard must not clear the running sync's flag.
+        //
+        // The nil-container return below used to skip the reset entirely. On an iOS
+        // background launch no window is created, so ContentView.onAppear — the only place
+        // modelContainer is assigned — never runs and the container is genuinely nil. The
+        // flag then stayed set for the life of the process and silently disabled every
+        // later sync, background and manual alike, while the BGTask still reported success.
+        defer { isSyncInProgress = false }
+
+        guard let container = modelContainer else {
+            print("⚠️ Background sync skipped: no ModelContainer (background launch before the UI existed)")
+            return
+        }
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
         await BackgroundFeedSync.syncAllFeeds(container: container)
@@ -133,8 +147,6 @@ class BackgroundSyncManager: ObservableObject {
         await Perf.measureAsync(.syncOPML) {
             await syncOPMLSubscriptions(container: container)
         }
-
-        await MainActor.run { isSyncInProgress = false }
     }
 
     /// Sync OPML subscriptions on the main actor (FeedManager requires mainContext)
