@@ -58,9 +58,13 @@ struct TodayView: View {
             : feedCategories.filter { $0.lowercased() != "alt" }
 
         var result = ["All"]
+        let podcastsTitle = String(localized: "Podcasts")
         if derived.hasPodcastArticles {
-            result.append(String(localized: "Podcasts"))
+            result.append(podcastsTitle)
         }
+        // A feed category literally named "Podcasts" (or "All") would duplicate a chip, and
+        // duplicate IDs in the ForEach below are undefined behaviour.
+        feedCategories.subtract(result)
         return result + feedCategories.sorted {
             $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
         }
@@ -70,20 +74,31 @@ struct TodayView: View {
         showFavoritesOnly ? derived.favoritesCount : derived.unreadCount
     }
 
-    // Store-wide totals. Counted in SQLite rather than by materialising every Article —
-    // these only ever render a number.
-    private var totalUnreadCount: Int {
-        (try? modelContext.fetchCount(ArticleQuery.totalCountDescriptor(unreadOnly: true))) ?? 0
+    /// Store-wide totals, counted in SQLite rather than by materialising every Article.
+    ///
+    /// Held in @State and refreshed from `.task(id:)` — **never** fetched during body.
+    /// `content(window:)` runs inside `ArticleWindow.body`, the view that owns the `@Query`,
+    /// so a `fetchCount` there touches the context the query observes, invalidates it, and
+    /// re-runs body, which fetches again. Selecting any category chip other than "All"
+    /// brought these counts into the filter menu, and the Today tab froze until iOS killed
+    /// the app. Same failure as `FeedArticlesView.unreadCount` (PR #112).
+    private struct StoreTotals: Equatable {
+        var unread = 0
+        var favorites = 0
+        /// Distinguishes "no articles yet" from "your filters hid everything".
+        var hasArticles = false
     }
 
-    private var totalFavoritesCount: Int {
-        (try? modelContext.fetchCount(ArticleQuery.totalCountDescriptor(unreadOnly: false))) ?? 0
-    }
+    @State private var storeTotals = StoreTotals()
 
-    /// Whether the store holds any articles at all, used to distinguish "no articles yet"
-    /// from "your filters hid everything".
-    private var storeHasArticles: Bool {
-        ((try? modelContext.fetchCount(FetchDescriptor<Article>())) ?? 0) > 0
+    private func refreshStoreTotals() {
+        let fresh = StoreTotals(
+            unread: (try? modelContext.fetchCount(ArticleQuery.totalCountDescriptor(unreadOnly: true))) ?? 0,
+            favorites: (try? modelContext.fetchCount(ArticleQuery.totalCountDescriptor(unreadOnly: false))) ?? 0,
+            hasArticles: ((try? modelContext.fetchCount(FetchDescriptor<Article>())) ?? 0) > 0
+        )
+        // Only write on change, so a refresh can never itself cause another render pass.
+        if fresh != storeTotals { storeTotals = fresh }
     }
 
     // Computed property for the dynamic title
@@ -165,13 +180,13 @@ struct TodayView: View {
 
                 // Articles list
                 if filteredArticles.isEmpty {
-                    if showFavoritesOnly && storeHasArticles {
+                    if showFavoritesOnly && storeTotals.hasArticles {
                         ContentUnavailableView(
                             "No Favorites Yet",
                             systemImage: "star",
                             description: Text("Swipe left on articles to add them to favorites.")
                         )
-                    } else if hideReadArticles && storeHasArticles {
+                    } else if hideReadArticles && storeTotals.hasArticles {
                         ContentUnavailableView(
                             "No Unread Articles",
                             systemImage: "checkmark.circle",
@@ -421,6 +436,11 @@ struct TodayView: View {
                 }
                 #endif
             }
+            // Keyed on what the window shows, so the totals follow syncs and read/favourite
+            // toggles without ever being fetched during body.
+            .task(id: "\(window.count)-\(derived.unreadCount)-\(derived.favoritesCount)") {
+                refreshStoreTotals()
+            }
             .confirmationDialog(
                 selectedCategory == "All"
                     ? "Mark all \(derived.unreadCount) articles as read?"
@@ -494,7 +514,7 @@ struct TodayView: View {
 
             // Show filtered counts with total in parentheses
             if daysToLoad > 1 || selectedCategory != "All" {
-                Text("\(derived.unreadCount) unread (\(totalUnreadCount) total) • \(derived.favoritesCount) favorites (\(totalFavoritesCount) total)")
+                Text("\(derived.unreadCount) unread (\(storeTotals.unread) total) • \(derived.favoritesCount) favorites (\(storeTotals.favorites) total)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

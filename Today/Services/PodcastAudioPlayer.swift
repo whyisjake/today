@@ -100,7 +100,9 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         }
 
         setupRemoteCommandCenter()
-        setupAudioSession()
+        // Don't touch the audio session here: this singleton is created at launch
+        // (ContentView), and activating .playback would interrupt the user's music or
+        // podcast. The session is claimed in play()/resume() and released in stop().
         setupAppLifecycleObservers()
     }
 
@@ -153,6 +155,21 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         // macOS doesn't require explicit audio session configuration
     }
 
+    /// Hand audio back to other apps and return to the mixable .ambient category
+    /// used for inline videos/GIFs.
+    private func releaseAudioSession() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        guard session.category != .ambient else { return }
+        do {
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
+            try session.setCategory(.ambient, mode: .default)
+        } catch {
+            print("Failed to release audio session: \(error)")
+        }
+        #endif
+    }
+
     // MARK: - Playback Control
 
     func play(article: Article) {
@@ -168,6 +185,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         }
 
         currentArticle = article
+        setupAudioSession()
 
         // Create player if needed
         if player == nil {
@@ -204,6 +222,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
 
     func resume() {
         guard isPaused else { return }
+        setupAudioSession()
         player?.play()
         player?.rate = playbackRate
         isPaused = false
@@ -235,6 +254,8 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         // Clear artwork cache
         cachedArtwork = nil
         cachedArtworkArticleId = nil
+
+        releaseAudioSession()
     }
 
     func togglePlayPause() {

@@ -70,9 +70,10 @@ class ArticleAudioPlayer: NSObject, ObservableObject {
     private func restoreAmbientAudioSession() {
         #if os(iOS)
         do {
-            // Restore .ambient category (for videos/GIFs that mix with other audio)
+            // Restore .ambient category (for videos/GIFs that mix with other audio),
+            // and tell the app we interrupted that it can resume.
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
-            try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             print("Failed to restore audio session: \(error)")
         }

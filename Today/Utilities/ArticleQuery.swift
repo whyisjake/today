@@ -177,7 +177,7 @@ enum ArticleQuery {
 
     /// Count-only descriptor for the store-wide totals.
     ///
-    /// These correspond to TodayView's `totalUnreadCount` / `totalFavoritesCount`, which
+    /// These correspond to TodayView's store-wide `storeTotals`, which
     /// apply neither a date window nor alt visibility, so they are expressible as pure
     /// counts and never need to materialise an object.
     static func totalCountDescriptor(unreadOnly: Bool) -> FetchDescriptor<Article> {
