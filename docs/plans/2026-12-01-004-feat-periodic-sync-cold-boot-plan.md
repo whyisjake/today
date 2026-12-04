@@ -152,7 +152,7 @@ By code reading, first frame does not wait on sync. But these run on the main ac
 ### Answered by the user (2026-12-04)
 
 - **Q1 Freshness:** 30 minutes per feed for automatic passes. Confirmed.
-- **Q2 Live vs "N new":** answered "yes", which does not pick between the two. Still open; needed before U3/U5 land, not before U1/U2.
+- **Q2 Live vs "N new":** **live.** New articles appear in the list as each feed is saved, accepting that the list can shift while reading. No "N new" affordance; U3 should save feeds with new articles promptly rather than batching them for long.
 - **Q3 `BGProcessingTask`:** approved, constrained to Wi-Fi and charging. `BGProcessingTaskRequest` offers `requiresExternalPower` and `requiresNetworkConnectivity` but no Wi-Fi-only flag, so U6 sets both and additionally skips the sweep when `NWPathMonitor` reports an expensive (cellular or hotspot) path.
 - **Q4 Broken feeds:** back off, and move persistently failing feeds into an inactive group in the Feeds list rather than hiding them. See U9.
 
@@ -323,6 +323,8 @@ Each unit ships on its own. U2 is pure bug-fixing and can go out immediately; U3
 ---
 
 ### U3. Commit each feed as it completes
+
+> **Status (2026-12-04): implemented, not yet built or run on device.** Done ahead of U1, so the coalescing rule is a judgement call rather than a measured one: a feed that inserted new articles is saved at once (live updates, per Q2); feeds that changed nothing visible — 304s, no new items, failures — are batched up to 20 per save. A failed save rolls back that batch so it cannot poison later ones. `recordFeedHealth` is gone; failures go through the same writer. `parseAllFeedsInBackground` survives as a collecting wrapper over the new `forEachFetchResult` engine, so `SyncConcurrencyTests` exercises the same scheduler. Time to first commit is emitted as a `sync-insert` event.
 
 **Goal:** Turn fetch-all-then-insert-all into a streaming pipeline. This is the unit that changes what launch feels like: new articles begin appearing about one feed-latency after the pass starts instead of after the slowest feed.
 

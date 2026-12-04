@@ -113,28 +113,70 @@ enum BackgroundFeedSync {
                 )
             }
 
-            // PHASE 1: Parse all feeds in background (no SwiftData access)
-            let parsedResults = await Perf.measureAsync(.syncFetchParse, "\(totalFeeds) feeds") {
-                await parseAllFeedsInBackground(requests: requests, session: session)
+            // Fetch and commit as a stream. Each result is applied the moment its fetch
+            // finishes, so new articles reach the list about one feed-latency into the pass
+            // instead of after the slowest feed — previously nothing was saved until every
+            // feed had been fetched, which at 300 feeds meant a minute or more of nothing.
+            //
+            // One writer context, used only from this consuming loop, so writes stay strictly
+            // serial even though fetches run concurrently. Never move commits into child tasks.
+            let writer = ModelContext(container)
+            var anyResponded = false
+            var modifiedCount = 0
+            var notModifiedCount = 0
+            var pendingCommitted = 0   // feeds applied to `writer` but not yet saved
+            var pendingFailures = 0    // failure records applied but not yet saved
+            var firstCommitAt: Date?
+
+            func flush() {
+                guard pendingCommitted + pendingFailures > 0 else { return }
+                do {
+                    try writer.save()
+                    outcome.committed += pendingCommitted
+                    if firstCommitAt == nil && pendingCommitted > 0 {
+                        let now = Date()
+                        firstCommitAt = now
+                        let ms = Int(now.timeIntervalSince(syncStartTime) * 1000)
+                        Perf.event(.syncInsert, "first commit after \(ms)ms")
+                    }
+                } catch {
+                    // Drop this batch so one bad save cannot poison every later one.
+                    Perf.logError("❌ [Sync] Save failed for \(pendingCommitted + pendingFailures) feeds: \(error.localizedDescription)")
+                    writer.rollback()
+                }
+                pendingCommitted = 0
+                pendingFailures = 0
             }
 
-            let notModifiedCount = parsedResults.parsed.filter { !$0.wasModified }.count
-            let successCount = parsedResults.parsed.filter { $0.wasModified && !$0.articles.isEmpty }.count
-            Perf.log("📡 [Sync] \(successCount) fetched, \(notModifiedCount) not modified (304), \(parsedResults.failures.count) failed")
-
-            outcome.failed = parsedResults.failures.count
-
-            // PHASE 2: Insert articles using a background ModelContext. On cancellation this
-            // still saves what was already fetched (within a short grace period) — dropping
-            // finished work is what made an expired background refresh worthless.
-            outcome.committed = await Perf.measureAsync(.syncInsert) {
-                await insertArticlesInChunks(parsedResults: parsedResults.parsed, container: container)
+            // begin/end rather than measureAsync: `Perf` is main-actor under this module's
+            // default isolation, so its async wrapper would run the final flush on main.
+            let streamInterval = Perf.begin(.syncFetchParse, "\(totalFeeds) feeds")
+            await forEachFetchResult(requests: requests, session: session) { result in
+                switch result {
+                case .success(let data):
+                    anyResponded = true
+                    if data.wasModified { modifiedCount += 1 } else { notModifiedCount += 1 }
+                    // nil: the feed was deleted mid-sync.
+                    guard let inserted = applyFeedResult(data, in: writer) else { return }
+                    pendingCommitted += 1
+                    // Save at once when there is something new to show (live updates were
+                    // chosen over an "N new" affordance); coalesce feeds that changed
+                    // nothing visible, so 300 304s cost a handful of saves rather than 300
+                    // @Query invalidations.
+                    if inserted > 0 || pendingCommitted + pendingFailures >= Self.coalescedSaveBatch {
+                        flush()
+                    }
+                case .failure(let failure):
+                    outcome.failed += 1
+                    if applyFeedFailure(failure, in: writer) { pendingFailures += 1 }
+                    if pendingCommitted + pendingFailures >= Self.coalescedSaveBatch { flush() }
+                }
             }
+            flush()
+            Perf.end(streamInterval)
             outcome.cancelled = Task.isCancelled
 
-            // Record per-feed health so a persistently broken feed is diagnosable rather than
-            // just missing from the results.
-            await recordFeedHealth(results: parsedResults, container: container)
+            Perf.log("📡 [Sync] \(modifiedCount) fetched, \(notModifiedCount) not modified (304), \(outcome.failed) failed, \(outcome.committed) saved")
 
             // Only claim a successful sync if at least one feed actually responded.
             //
@@ -148,7 +190,7 @@ enum BackgroundFeedSync {
             if outcome.cancelled {
                 Perf.event(.syncTotal, "cancelled after \(outcome.committed)/\(totalFeeds) feeds — not recording a sync")
                 Perf.log("↩️ [Sync] Cancelled; kept \(outcome.committed) of \(totalFeeds) feeds, last-sync date untouched")
-            } else if parsedResults.hadAnySuccess {
+            } else if anyResponded {
                 UserDefaults.standard.set(syncStartTime, forKey: "com.today.lastGlobalSyncDate")
                 let duration = Date().timeIntervalSince(syncStartTime)
                 Perf.log("✅ [Sync] Completed in \(String(format: "%.1f", duration))s")
@@ -182,10 +224,35 @@ enum BackgroundFeedSync {
         requests: [FeedFetchRequest],
         session: URLSession = ConditionalHTTPClient.defaultSession
     ) async -> FetchPhaseResults {
-        guard !requests.isEmpty else { return FetchPhaseResults() }
-
         var results = FetchPhaseResults()
         results.parsed.reserveCapacity(requests.count)
+        await forEachFetchResult(requests: requests, session: session) { result in
+            switch result {
+            case .success(let data): results.parsed.append(data)
+            case .failure(let failure): results.failures.append(failure)
+            }
+        }
+        return results
+    }
+
+    /// Saves are coalesced up to this many feeds when nothing new needs showing.
+    static let coalescedSaveBatch = 20
+
+    /// The fetch engine: keeps `maxConcurrentRequests` in flight and hands each result to
+    /// `handle` as it completes, serially, on the calling task. `syncAllFeeds` commits from
+    /// `handle`; `parseAllFeedsInBackground` just collects.
+    ///
+    /// On cancellation it stops scheduling new work and drains what is in flight; requests
+    /// cut off by the cancellation yield nothing rather than a failure.
+    @concurrent nonisolated static func forEachFetchResult(
+        requests: [FeedFetchRequest],
+        session: URLSession = ConditionalHTTPClient.defaultSession,
+        _ handle: (Result<ParsedFeedData, FeedFailure>) -> Void
+    ) async {
+        #if DEBUG
+        assert(!Thread.isMainThread, "forEachFetchResult must not run on the main thread")
+        #endif
+        guard !requests.isEmpty else { return }
 
         await withTaskGroup(of: Result<ParsedFeedData, FeedFailure>?.self) { group in
             var next = 0
@@ -199,11 +266,7 @@ enum BackgroundFeedSync {
 
             // Refill as each completes, so the slot count stays constant.
             while let result = await group.next() {
-                switch result {
-                case .success(let data): results.parsed.append(data)
-                case .failure(let failure): results.failures.append(failure)
-                case nil: break // cancelled before issuing
-                }
+                if let result { handle(result) } // nil: cancelled before or during the request
 
                 // On cancellation stop scheduling new work, but keep draining what is already
                 // in flight — feeds that already succeeded should not be thrown away.
@@ -214,8 +277,6 @@ enum BackgroundFeedSync {
                 next += 1
             }
         }
-
-        return results
     }
 
     /// One feed's fetch and parse, with the failure boundary and cancellation checks.
@@ -463,102 +524,123 @@ enum BackgroundFeedSync {
                 }
             }
 
-            let feedID = feedData.feedID
-            // Fetch rather than context.model(for:), which can hand back an unrealised stub
-            // for an identifier that no longer exists — the `as? Feed` cast would then skip
-            // the feed silently. A miss here means the feed was deleted mid-sync.
-            let matches = (try? context.fetch(FetchDescriptor<Feed>(
-                predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
-            ))) ?? []
-            guard let feed = matches.first else {
-                Perf.log("⚠️ [Sync] Feed deleted mid-sync; skipping its results")
-                continue
-            }
-
-            // Update cache headers regardless of modification status
-            feed.httpLastModified = feedData.newLastModified
-            feed.httpEtag = feedData.newEtag
-
-            // Update URL only if there was a permanent redirect. `finalURL` is nil for
-            // 302/303/307 precisely so a temporary redirect cannot overwrite a subscription.
-            if let newURL = feedData.finalURL {
-                feed.url = newURL.absoluteString
-            }
-
-            // A response is a success even when unchanged, so clear any recorded failure.
-            feed.lastSyncError = nil
-            feed.consecutiveSyncFailureCount = 0
-
-            // If feed wasn't modified, just update lastFetched and move on
-            if !feedData.wasModified {
-                feed.lastFetched = Date()
-                Self.save(context, label: "304 for \(feed.url)")
-                committed += 1
-                continue
-            }
-
-            // Look up only the articles this response could possibly collide with, instead of
-            // faulting in the feed's entire history. The old code walked `feed.articles` twice
-            // — once for GUID dedup and again for the audio backfill — so insertion cost grew
-            // with everything the feed had ever published. U2 indexed `guid` for this.
-            let parsedGUIDs = feedData.articles.map(\.guid)
-            let colliding = (try? context.fetch(FetchDescriptor<Article>(
-                predicate: #Predicate<Article> {
-                    $0.feed?.persistentModelID == feedID && parsedGUIDs.contains($0.guid)
-                }
-            ))) ?? []
-            let existingByGUID = Dictionary(
-                colliding.map { ($0.guid, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-
-            // Filter to only new articles
-            let newArticles = feedData.articles.filter { existingByGUID[$0.guid] == nil }
-
-            for parsedArticle in newArticles {
-                let article = Article(
-                    title: parsedArticle.title,
-                    link: parsedArticle.link,
-                    articleDescription: parsedArticle.description,
-                    content: parsedArticle.content,
-                    contentEncoded: parsedArticle.contentEncoded,
-                    imageUrl: parsedArticle.imageUrl,
-                    publishedDate: parsedArticle.publishedDate ?? Date(),
-                    author: parsedArticle.author,
-                    guid: parsedArticle.guid,
-                    feed: feed,
-                    redditSubreddit: parsedArticle.redditSubreddit,
-                    redditCommentsUrl: parsedArticle.redditCommentsUrl,
-                    redditPostId: parsedArticle.redditPostId,
-                    audioUrl: parsedArticle.audioUrl,
-                    audioDuration: parsedArticle.audioDuration,
-                    audioType: parsedArticle.audioType
-                )
-                context.insert(article)
-            }
-
-            // Backfill audio onto articles that already existed. One pass over the parsed
-            // articles using the GUID map, rather than the old nested loop over every
-            // existing article with a linear `first(where:)` inside it — that was
-            // O(existing × parsed) and grew with the feed's whole history.
-            for parsedArticle in feedData.articles {
-                guard let audioUrl = parsedArticle.audioUrl,
-                      let existing = existingByGUID[parsedArticle.guid],
-                      existing.audioUrl == nil else { continue }
-                existing.audioUrl = audioUrl
-                existing.audioDuration = parsedArticle.audioDuration
-                existing.audioType = parsedArticle.audioType
-            }
-
-            feed.lastFetched = Date()
-
-            // Save per feed rather than once at the end. A single terminal save produced one
-            // large @Query invalidation — the visible mid-sync stall — and meant a failure
-            // part-way through discarded every feed's work.
-            Self.save(context, label: feed.url)
+            guard applyFeedResult(feedData, in: context) != nil else { continue }
+            // One save per feed: this path is the test entry point, not the streaming sync,
+            // which coalesces.
+            Self.save(context, label: "feed \(committed + 1)")
             committed += 1
         }
         return committed
+    }
+
+    /// Apply one feed's fetch result to `context` without saving: validators, redirect, health
+    /// reset, new articles and audio backfill.
+    ///
+    /// - Returns: the number of articles inserted, or nil if the feed was deleted mid-sync.
+    @discardableResult
+    nonisolated static func applyFeedResult(_ feedData: ParsedFeedData, in context: ModelContext) -> Int? {
+        let feedID = feedData.feedID
+        // Fetch rather than context.model(for:), which can hand back an unrealised stub
+        // for an identifier that no longer exists — the `as? Feed` cast would then skip
+        // the feed silently. A miss here means the feed was deleted mid-sync.
+        let matches = (try? context.fetch(FetchDescriptor<Feed>(
+            predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
+        ))) ?? []
+        guard let feed = matches.first else {
+            Perf.log("⚠️ [Sync] Feed deleted mid-sync; skipping its results")
+            return nil
+        }
+
+        // Update cache headers regardless of modification status
+        feed.httpLastModified = feedData.newLastModified
+        feed.httpEtag = feedData.newEtag
+
+        // Update URL only if there was a permanent redirect. `finalURL` is nil for
+        // 302/303/307 precisely so a temporary redirect cannot overwrite a subscription.
+        if let newURL = feedData.finalURL {
+            feed.url = newURL.absoluteString
+        }
+
+        // A response is a success even when unchanged, so clear any recorded failure.
+        feed.lastSyncError = nil
+        feed.consecutiveSyncFailureCount = 0
+
+        // If feed wasn't modified, just update lastFetched and move on
+        if !feedData.wasModified {
+            feed.lastFetched = Date()
+            return 0
+        }
+
+        // Look up only the articles this response could possibly collide with, instead of
+        // faulting in the feed's entire history. The old code walked `feed.articles` twice
+        // — once for GUID dedup and again for the audio backfill — so insertion cost grew
+        // with everything the feed had ever published. U2 indexed `guid` for this.
+        let parsedGUIDs = feedData.articles.map(\.guid)
+        let colliding = (try? context.fetch(FetchDescriptor<Article>(
+            predicate: #Predicate<Article> {
+                $0.feed?.persistentModelID == feedID && parsedGUIDs.contains($0.guid)
+            }
+        ))) ?? []
+        let existingByGUID = Dictionary(
+            colliding.map { ($0.guid, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        // Filter to only new articles
+        let newArticles = feedData.articles.filter { existingByGUID[$0.guid] == nil }
+
+        for parsedArticle in newArticles {
+            let article = Article(
+                title: parsedArticle.title,
+                link: parsedArticle.link,
+                articleDescription: parsedArticle.description,
+                content: parsedArticle.content,
+                contentEncoded: parsedArticle.contentEncoded,
+                imageUrl: parsedArticle.imageUrl,
+                publishedDate: parsedArticle.publishedDate ?? Date(),
+                author: parsedArticle.author,
+                guid: parsedArticle.guid,
+                feed: feed,
+                redditSubreddit: parsedArticle.redditSubreddit,
+                redditCommentsUrl: parsedArticle.redditCommentsUrl,
+                redditPostId: parsedArticle.redditPostId,
+                audioUrl: parsedArticle.audioUrl,
+                audioDuration: parsedArticle.audioDuration,
+                audioType: parsedArticle.audioType
+            )
+            context.insert(article)
+        }
+
+        // Backfill audio onto articles that already existed. One pass over the parsed
+        // articles using the GUID map, rather than the old nested loop over every
+        // existing article with a linear `first(where:)` inside it — that was
+        // O(existing × parsed) and grew with the feed's whole history.
+        for parsedArticle in feedData.articles {
+            guard let audioUrl = parsedArticle.audioUrl,
+                  let existing = existingByGUID[parsedArticle.guid],
+                  existing.audioUrl == nil else { continue }
+            existing.audioUrl = audioUrl
+            existing.audioDuration = parsedArticle.audioDuration
+            existing.audioType = parsedArticle.audioType
+        }
+
+        feed.lastFetched = Date()
+        return newArticles.count
+    }
+
+    /// Record a feed's fetch failure on `context` without saving.
+    ///
+    /// - Returns: false if the feed no longer exists.
+    @discardableResult
+    nonisolated static func applyFeedFailure(_ failure: FeedFailure, in context: ModelContext) -> Bool {
+        let feedID = failure.id
+        let matches = (try? context.fetch(FetchDescriptor<Feed>(
+            predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
+        ))) ?? []
+        guard let feed = matches.first else { return false }
+        feed.lastSyncError = failure.message
+        feed.consecutiveSyncFailureCount = (feed.consecutiveSyncFailureCount ?? 0) + 1
+        return true
     }
 
     /// Save, logging rather than throwing: one feed's save failure must not abort the rest.
@@ -568,28 +650,6 @@ enum BackgroundFeedSync {
         } catch {
             Perf.logError("❌ [Sync] Save failed for \(label): \(error.localizedDescription)")
         }
-    }
-
-    /// Record per-feed sync health: clear it on success, accumulate it on failure.
-    @concurrent nonisolated private static func recordFeedHealth(
-        results: FetchPhaseResults,
-        container: ModelContainer
-    ) async {
-        guard !results.failures.isEmpty else { return }
-        let context = ModelContext(container)
-
-        for failure in results.failures {
-            let feedID = failure.id
-            let matches = (try? context.fetch(FetchDescriptor<Feed>(
-                predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
-            ))) ?? []
-            guard let feed = matches.first else { continue }
-
-            feed.lastSyncError = failure.message
-            feed.consecutiveSyncFailureCount = (feed.consecutiveSyncFailureCount ?? 0) + 1
-        }
-
-        save(context, label: "feed health")
     }
 
     enum SyncError: LocalizedError {
