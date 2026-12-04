@@ -322,6 +322,23 @@ nonisolated enum BackgroundFeedSync {
         let finalURL: URL?
     }
 
+    /// Reddit refuses requests without a descriptive User-Agent, for its `.rss` feeds as much
+    /// as its `.json` ones.
+    static let redditUserAgent = "ios:com.today.app:v1.0 (by /u/TodayApp)"
+
+    nonisolated static func isRedditURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "reddit.com" || host.hasSuffix(".reddit.com")
+    }
+
+    /// Throws for an HTTP error status. Without this an error page went to the parsers and
+    /// was reported as "Failed to parse feed": Reddit's 429s and 403s, and its 404, which is
+    /// a well-formed Atom feed titled "Not Found" with no entries.
+    nonisolated private static func requireSuccess(_ response: ConditionalHTTPResponse) throws {
+        guard let code = response.statusCode, code != 304 else { return }
+        guard (200..<300).contains(code) else { throw SyncError.httpStatus(code) }
+    }
+
     /// Fetch and parse a single feed with conditional GET (runs on background thread)
     @concurrent nonisolated private static func fetchAndParseFeed(
         url: String,
@@ -361,9 +378,10 @@ nonisolated enum BackgroundFeedSync {
             url: feedURL,
             lastModified: lastModified,
             etag: etag,
-            additionalHeaders: ["User-Agent": "ios:com.today.app:v1.0 (by /u/TodayApp)"],
+            additionalHeaders: ["User-Agent": redditUserAgent],
             session: session
         )
+        try requireSuccess(response)
         try Task.checkCancellation()
 
         // Handle 304 Not Modified
@@ -409,6 +427,7 @@ nonisolated enum BackgroundFeedSync {
             etag: etag,
             session: session
         )
+        try requireSuccess(response)
         // Parsing is the expensive part; skip it if the sync was cancelled mid-flight.
         try Task.checkCancellation()
 
@@ -451,8 +470,10 @@ nonisolated enum BackgroundFeedSync {
             url: feedURL,
             lastModified: lastModified,
             etag: etag,
+            additionalHeaders: isRedditURL(feedURL) ? ["User-Agent": redditUserAgent] : [:],
             session: session
         )
+        try requireSuccess(response)
         // Parsing is the expensive part; skip it if the sync was cancelled mid-flight.
         try Task.checkCancellation()
 
@@ -689,11 +710,13 @@ nonisolated enum BackgroundFeedSync {
     nonisolated enum SyncError: LocalizedError {
         case invalidURL
         case parsingFailed
+        case httpStatus(Int)
 
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "Invalid feed URL"
             case .parsingFailed: return "Failed to parse feed"
+            case .httpStatus(let code): return "HTTP \(code)"
             }
         }
     }

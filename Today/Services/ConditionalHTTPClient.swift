@@ -16,6 +16,9 @@ nonisolated struct ConditionalHTTPResponse: Sendable {
     let etag: String?
     let finalURL: URL?
     let hadPermanentRedirect: Bool
+    /// The HTTP status, or nil for a non-HTTP response. The fetch does not throw on an error
+    /// status; callers decide, since some error bodies are still worth reading.
+    var statusCode: Int? = nil
 }
 
 /// Observes redirects for a single request so permanent ones can be told apart from
@@ -156,7 +159,8 @@ nonisolated enum ConditionalHTTPClient {
                 lastModified: lastModified, // Keep existing values
                 etag: etag,
                 finalURL: finalURL,
-                hadPermanentRedirect: hadPermanentRedirect
+                hadPermanentRedirect: hadPermanentRedirect,
+                statusCode: httpResponse.statusCode
             )
         }
 
@@ -170,7 +174,8 @@ nonisolated enum ConditionalHTTPClient {
             lastModified: newLastModified,
             etag: newEtag,
             finalURL: finalURL,
-            hadPermanentRedirect: hadPermanentRedirect
+            hadPermanentRedirect: hadPermanentRedirect,
+            statusCode: httpResponse.statusCode
         )
     }
 }
