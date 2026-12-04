@@ -30,7 +30,19 @@ class BackgroundSyncManager: ObservableObject {
     /// Always read and written on the main actor to avoid data races.
     @MainActor @Published var isSyncInProgress = false
 
-    private init() {}
+    /// What a call to `performBackgroundSync` did. Lets the BGTask handler report its result
+    /// honestly, and lets tests assert the guard paths without a real `BGTask`.
+    enum SyncPassResult: Equatable {
+        /// Another pass was already running; it is doing the work.
+        case skippedAlreadyRunning
+        /// No container yet. Should be impossible now that `TodayApp.init` sets it.
+        case skippedNoContainer
+        case ran(SyncOutcome)
+    }
+
+    /// Internal rather than private so tests can exercise an instance without touching the
+    /// app's shared one.
+    init() {}
 
     // MARK: - iOS Background Tasks
 
@@ -63,29 +75,38 @@ class BackgroundSyncManager: ObservableObject {
     }
 
     /// Handle background sync task
+    @MainActor
     private func handleBackgroundSync(task: BGAppRefreshTask) async {
         print("🔔 Background sync task triggered by iOS")
 
         // Schedule the next sync
         scheduleBackgroundSync()
 
-        // Create a task to perform the sync
-        let syncTask = Task {
-            await performBackgroundSync()
-        }
+        let syncTask = Task { await performBackgroundSync() }
 
-        // Handle task expiration
-        task.expirationHandler = {
+        // Explicitly @Sendable: iOS calls this off the main thread, and a closure inferred
+        // as main-actor isolated (the module default) would trap on the isolation check.
+        task.expirationHandler = { @Sendable in
             print("⏱️ Background sync task expired (iOS terminated it)")
             syncTask.cancel()
         }
 
-        // Wait for sync to complete, then mark the BGTask done
-        await syncTask.value
-        task.setTaskCompleted(success: true)
-        print("✅ Background sync task completed successfully")
+        let result = await syncTask.value
+        let success = Self.reportsSuccess(result)
+        task.setTaskCompleted(success: success)
+        print(success ? "✅ Background sync task completed" : "⚠️ Background sync task did not finish: \(result)")
     }
     #endif
+
+    /// Whether a pass counts as a completed BGTask. Previously always `true`, which tells iOS
+    /// the work finished even when it expired with most feeds unfetched.
+    nonisolated static func reportsSuccess(_ result: SyncPassResult) -> Bool {
+        switch result {
+        case .skippedAlreadyRunning: return true // a foreground pass is doing the work
+        case .skippedNoContainer: return false
+        case .ran(let outcome): return !outcome.cancelled
+        }
+    }
 
     // MARK: - macOS Timer-based Sync
 
@@ -111,30 +132,38 @@ class BackgroundSyncManager: ObservableObject {
 
     /// Perform the actual background sync
     /// Parsing and insertion run entirely off the main thread via BackgroundFeedSync
-    private func performBackgroundSync() async {
-        // Atomically check-and-set isSyncInProgress in a single MainActor hop to prevent
-        // two concurrent callers from both passing the guard before either sets the flag.
-        let started = await MainActor.run { () -> Bool in
-            guard !isSyncInProgress else { return false }
-            isSyncInProgress = true
-            return true
+    @MainActor
+    @discardableResult
+    func performBackgroundSync() async -> SyncPassResult {
+        // Check the container *before* taking the in-progress flag. The old order took the
+        // flag, then returned on a nil container without clearing it — wedging every later
+        // sync, manual ones included, until the app was killed. A background launch hit this
+        // because the container used to be assigned only in `.onAppear`.
+        guard let container = modelContainer else {
+            print("⚠️ Sync skipped: no model container yet")
+            return .skippedNoContainer
         }
-        guard started else { return }
-
-        guard let container = modelContainer else { return }
+        guard !isSyncInProgress else { return .skippedAlreadyRunning }
+        isSyncInProgress = true
+        defer { isSyncInProgress = false }
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
-        await BackgroundFeedSync.syncAllFeeds(container: container)
+        let outcome = await BackgroundFeedSync.syncAllFeeds(container: container)
 
         // The OPML managers stay main-actor because they own @Published state and
         // mainContext, but their expensive stages no longer run there: fetch, XML parse,
         // the managed-feed snapshot and deactivations are all @concurrent. Only adding a
         // newly-discovered feed still hops to the main actor.
-        await Perf.measureAsync(.syncOPML) {
-            await syncOPMLSubscriptions(container: container)
+        //
+        // Skipped when the pass was cancelled: it is network work that cannot finish inside
+        // an expired BGTask, and the next full pass picks it up.
+        if !outcome.cancelled && !Task.isCancelled {
+            await Perf.measureAsync(.syncOPML) {
+                await syncOPMLSubscriptions(container: container)
+            }
         }
 
-        await MainActor.run { isSyncInProgress = false }
+        return .ran(outcome)
     }
 
     /// Sync OPML subscriptions on the main actor (FeedManager requires mainContext)

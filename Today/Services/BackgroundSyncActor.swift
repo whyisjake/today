@@ -46,6 +46,22 @@ struct FetchPhaseResults: Sendable {
     var hadAnySuccess: Bool { !parsed.isEmpty }
 }
 
+/// What one sync pass actually did.
+///
+/// Returned so callers can be honest about it: a background refresh that iOS expired
+/// part-way through used to be reported as a success *and* recorded as a full sync, which
+/// then suppressed the launch sync for two hours while most feeds were still stale.
+struct SyncOutcome: Sendable, Equatable {
+    /// Active feeds the pass set out to fetch.
+    var attempted = 0
+    /// Feeds whose results were saved, including 304s.
+    var committed = 0
+    /// Feeds that genuinely failed. Requests cut off by cancellation are not counted.
+    var failed = 0
+    /// The pass was cancelled (BGTask expiry) before it finished.
+    var cancelled = false
+}
+
 /// Service for background feed syncing
 /// Both parsing and database insertion run off the main thread
 enum BackgroundFeedSync {
@@ -53,10 +69,11 @@ enum BackgroundFeedSync {
     /// Sync all active feeds
     /// - Parsing and insertion both happen on background threads via a background ModelContext
     /// - Parameter session: injected by tests; production uses the timeout-configured default.
+    @discardableResult
     @concurrent nonisolated static func syncAllFeeds(
         container: ModelContainer,
         session: URLSession = ConditionalHTTPClient.defaultSession
-    ) async {
+    ) async -> SyncOutcome {
         #if DEBUG
         // Guards the @concurrent annotations above. This module builds with
         // SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor and SWIFT_APPROACHABLE_CONCURRENCY = YES,
@@ -70,6 +87,7 @@ enum BackgroundFeedSync {
         let syncStartTime = Date()
         let syncInterval = Perf.begin(.syncTotal)
         defer { Perf.end(syncInterval) }
+        var outcome = SyncOutcome()
 
         do {
             // Fetch active feeds using a background context
@@ -80,8 +98,9 @@ enum BackgroundFeedSync {
             let feeds = try context.fetch(descriptor)
             let totalFeeds = feeds.count
 
+            outcome.attempted = totalFeeds
             guard totalFeeds > 0 else {
-                return
+                return outcome
             }
 
             // Extract only Sendable values before leaving this context's scope
@@ -103,10 +122,15 @@ enum BackgroundFeedSync {
             let successCount = parsedResults.parsed.filter { $0.wasModified && !$0.articles.isEmpty }.count
             Perf.log("📡 [Sync] \(successCount) fetched, \(notModifiedCount) not modified (304), \(parsedResults.failures.count) failed")
 
-            // PHASE 2: Insert articles using a background ModelContext
-            await Perf.measureAsync(.syncInsert) {
+            outcome.failed = parsedResults.failures.count
+
+            // PHASE 2: Insert articles using a background ModelContext. On cancellation this
+            // still saves what was already fetched (within a short grace period) — dropping
+            // finished work is what made an expired background refresh worthless.
+            outcome.committed = await Perf.measureAsync(.syncInsert) {
                 await insertArticlesInChunks(parsedResults: parsedResults.parsed, container: container)
             }
+            outcome.cancelled = Task.isCancelled
 
             // Record per-feed health so a persistently broken feed is diagnosable rather than
             // just missing from the results.
@@ -117,7 +141,14 @@ enum BackgroundFeedSync {
             // needsSync() gates on this timestamp with a 2-hour window, so writing it after a
             // total failure meant the app refused to retry for two hours precisely when it
             // most needed to — offline at launch, or a DNS blip, and the feeds stay stale.
-            if parsedResults.hadAnySuccess {
+            //
+            // A cancelled pass is never recorded either, even if some feeds were saved: the
+            // rest were never fetched, and advancing the date would stop the next launch from
+            // finishing the job. Saved feeds answer 304 next time, so the retry is cheap.
+            if outcome.cancelled {
+                Perf.event(.syncTotal, "cancelled after \(outcome.committed)/\(totalFeeds) feeds — not recording a sync")
+                Perf.log("↩️ [Sync] Cancelled; kept \(outcome.committed) of \(totalFeeds) feeds, last-sync date untouched")
+            } else if parsedResults.hadAnySuccess {
                 UserDefaults.standard.set(syncStartTime, forKey: "com.today.lastGlobalSyncDate")
                 let duration = Date().timeIntervalSince(syncStartTime)
                 Perf.log("✅ [Sync] Completed in \(String(format: "%.1f", duration))s")
@@ -129,6 +160,7 @@ enum BackgroundFeedSync {
         } catch {
             Perf.logError("❌ [Sync] Error: \(error.localizedDescription)")
         }
+        return outcome
     }
 
     /// Maximum feed requests in flight at once.
@@ -215,7 +247,14 @@ enum BackgroundFeedSync {
         } catch is CancellationError {
             // Not a feed problem — do not record it against the feed's health.
             return nil
+        } catch let error as URLError where error.code == .cancelled {
+            // Cancelling the sync cancels in-flight URLSession requests, which surface as
+            // URLError.cancelled rather than CancellationError. Every BGTask expiry used to
+            // charge a failure to each feed still in flight.
+            return nil
         } catch {
+            // Any other error raised after cancellation is a side effect of it, not the feed.
+            if Task.isCancelled { return nil }
             // Per-feed failure boundary: one bad feed must never abort the sync.
             return .failure(FeedFailure(id: request.id, message: error.localizedDescription))
         }
@@ -392,19 +431,36 @@ enum BackgroundFeedSync {
     /// Insert articles using a background ModelContext — does not touch the main actor
     /// Not private: SyncOutcomeTests drives this directly to exercise the deleted-feed path,
     /// which cannot be produced through the normal sync entry point.
-    @concurrent nonisolated static func insertArticlesInChunks(parsedResults: [ParsedFeedData], container: ModelContainer) async {
+    ///
+    /// - Parameter cancellationGrace: once the task is cancelled, how long to keep saving
+    ///   results already in hand. A BGTask's expiration handler leaves a few seconds before
+    ///   iOS suspends the app; feeds fetched before expiry are worth those seconds.
+    /// - Returns: the number of feeds whose results were saved (304s included).
+    @discardableResult
+    @concurrent nonisolated static func insertArticlesInChunks(
+        parsedResults: [ParsedFeedData],
+        container: ModelContainer,
+        cancellationGrace: TimeInterval = 2
+    ) async -> Int {
         #if DEBUG
         assert(!Thread.isMainThread, "insertArticlesInChunks must not run on the main thread")
         #endif
         // Background context: all writes stay off the main thread.
         // SwiftData notifies @Query observers automatically on save.
         let context = ModelContext(container)
+        var committed = 0
+        var graceDeadline: Date?
 
         for feedData in parsedResults {
-            // Stop between feeds rather than mid-feed, so no feed is left half-updated.
+            // On cancellation keep saving for a short grace period, then stop — always between
+            // feeds, so no feed is left half-updated.
             if Task.isCancelled {
-                Perf.log("↩️ [Sync] Insertion cancelled; earlier feeds already saved")
-                break
+                let deadline = graceDeadline ?? Date().addingTimeInterval(cancellationGrace)
+                graceDeadline = deadline
+                if Date() >= deadline {
+                    Perf.log("↩️ [Sync] Insertion stopped after cancellation; \(committed) feeds saved")
+                    break
+                }
             }
 
             let feedID = feedData.feedID
@@ -437,6 +493,7 @@ enum BackgroundFeedSync {
             if !feedData.wasModified {
                 feed.lastFetched = Date()
                 Self.save(context, label: "304 for \(feed.url)")
+                committed += 1
                 continue
             }
 
@@ -499,7 +556,9 @@ enum BackgroundFeedSync {
             // large @Query invalidation — the visible mid-sync stall — and meant a failure
             // part-way through discarded every feed's work.
             Self.save(context, label: feed.url)
+            committed += 1
         }
+        return committed
     }
 
     /// Save, logging rather than throwing: one feed's save failure must not abort the rest.

@@ -66,6 +66,12 @@ struct TodayApp: App {
         let initInterval = Perf.begin(.appInit)
         defer { Perf.end(initInterval) }
 
+        // Hand the container to the sync manager before anything can trigger a sync. iOS can
+        // launch the app straight into the background to run the refresh task, and then no
+        // window appears and `.onAppear` never runs — the container used to be set only there,
+        // so a background launch could not sync at all.
+        BackgroundSyncManager.shared.modelContainer = sharedModelContainer
+
         #if os(iOS)
         // Configure audio session to mix with other audio (music, podcasts, etc.)
         // This allows animated GIFs and videos to play without interrupting user's audio
@@ -112,9 +118,6 @@ struct TodayApp: App {
             ContentView()
                 .tint(accentColor.color)
                 .onAppear {
-                    // Set the model container for background sync (must be on MainActor)
-                    BackgroundSyncManager.shared.modelContainer = sharedModelContainer
-
                     // Schedule background sync when app launches
                     BackgroundSyncManager.shared.enableBackgroundFetch()
 

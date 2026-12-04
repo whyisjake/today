@@ -149,6 +149,13 @@ By code reading, first frame does not wait on sync. But these run on the main ac
 7. **Real scale.** What does the heaviest real library look like — feed count, how many Reddit feeds, how many dead? An exported OPML would make the U1 fixture realistic. Reddit matters because raising concurrency risks 429s from a single host.
 8. **Is a server component permanently out of scope?** It is the only way to *guarantee* fresh content at launch; everything in this plan is best-effort by design of the platform.
 
+### Answered by the user (2026-12-04)
+
+- **Q1 Freshness:** 30 minutes per feed for automatic passes. Confirmed.
+- **Q2 Live vs "N new":** answered "yes", which does not pick between the two. Still open; needed before U3/U5 land, not before U1/U2.
+- **Q3 `BGProcessingTask`:** approved, constrained to Wi-Fi and charging. `BGProcessingTaskRequest` offers `requiresExternalPower` and `requiresNetworkConnectivity` but no Wi-Fi-only flag, so U6 sets both and additionally skips the sweep when `NWPathMonitor` reports an expensive (cellular or hotspot) path.
+- **Q4 Broken feeds:** back off, and move persistently failing feeds into an inactive group in the Feeds list rather than hiding them. See U9.
+
 ### Resolved During Planning
 
 - **Can a `BGAppRefreshTask` finish hundreds of feeds?** No, by the arithmetic in Problem Frame §1 — and it does not need to once passes are budgeted and resumable.
@@ -275,6 +282,10 @@ Each unit ships on its own. U2 is pure bug-fixing and can go out immediately; U3
 ---
 
 ### U2. Make background launch and expiry correct
+
+> **Status (2026-12-04): implemented, not yet built or run on device.** Two departures from the approach below:
+> - A cancelled pass **never** advances `lastGlobalSyncDate`, even if it saved some feeds. Advancing it on partial progress is exactly what suppressed the launch sync; saved feeds answer 304 on the retry, so it is cheap.
+> - Added a fix the plan missed: cancelling the pass cancels in-flight `URLSession` requests, which throw `URLError.cancelled`, not `CancellationError`, so every expiry charged a failure to each in-flight feed. `fetchOne` now treats both, and any error raised after cancellation, as "not attempted".
 
 **Goal:** Fix the defects that make today's background refresh worthless or harmful for large libraries. Small, isolated, shippable before anything else.
 
@@ -495,6 +506,33 @@ Each unit ships on its own. U2 is pure bug-fixing and can go out immediately; U3
 **Dependencies:** U4, and evidence from U1/U4 that budget is still the constraint
 
 **Approach:** Derive a per-feed interval from recent publishing gaps and consecutive 304s, clamped between the global freshness interval and a day, and feed it to the planner in place of the single constant. Only worth doing if 300-feed libraries are still not fully covered between typical launches after U4–U6. Not specified further until that evidence exists.
+
+---
+
+### U9. "Not Responding" group for persistently failing feeds
+
+**Goal:** Make backed-off feeds visible and recoverable, per the user's answer to Q4: move them into their own group in the Feeds list instead of silently skipping them.
+
+**Requirements:** R6
+
+**Dependencies:** U4 (backoff and `lastSyncAttempt`)
+
+**Files:**
+- Modify: `Today/Views/FeedListView.swift` (new section, row affordances)
+- Modify: `Today/Models/Feed.swift` (computed `isNotResponding`; no stored field)
+- Test: `TodayTests/FeedHealthTests.swift` (new)
+
+**Approach:**
+- Derive the state, don't store it: `isNotResponding = (consecutiveSyncFailureCount ?? 0) >= threshold` (start at 5, roughly a day of backoff). A feed that succeeds resets the count, so it leaves the group on its own.
+- Do **not** reuse `isActive`. OPML sync owns that flag — it deactivates feeds removed from a subscription — so overloading it would let OPML re-activate a dead feed or let health checks deactivate an OPML feed.
+- Feeds list: a "Not Responding" section after the categories, showing `lastSyncError` and the last success date. Row actions: **Retry now** (single-feed `userInitiated` fetch), **Edit URL**, **Delete**.
+- Not-responding feeds stay in the planner at the capped backoff (once a day) and are always included in a manual sync.
+- Today list and sidebar are unaffected: existing articles from those feeds still show.
+
+**Test scenarios:**
+- Count at threshold → in group; one success → out of group.
+- An OPML-managed feed that is failing appears in the group and keeps `isActive == true`.
+- Retry now on a recovered feed clears the error and moves it back.
 
 ---
 
