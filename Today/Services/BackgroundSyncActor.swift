@@ -81,11 +81,13 @@ enum BackgroundFeedSync {
     ///     everything, which is what tests and explicit user syncs want.
     ///   - session: injected by tests; otherwise chosen from the policy.
     ///   - now: injected by tests to control staleness.
+    ///   - onlyFeedIDs: restrict the pass to these feeds — the "Retry Now" action.
     @concurrent nonisolated static func syncAllFeeds(
         container: ModelContainer,
         policy: SyncPolicy = .userInitiated,
         session: URLSession? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        onlyFeedIDs: Set<PersistentIdentifier>? = nil
     ) async -> SyncOutcome {
         let session = session ?? (policy.usesShortTimeouts
             ? ConditionalHTTPClient.backgroundRefreshSession
@@ -111,7 +113,10 @@ enum BackgroundFeedSync {
             let descriptor = FetchDescriptor<Feed>(
                 predicate: #Predicate<Feed> { $0.isActive }
             )
-            let feeds = try context.fetch(descriptor)
+            var feeds = try context.fetch(descriptor)
+            if let onlyFeedIDs {
+                feeds = feeds.filter { onlyFeedIDs.contains($0.persistentModelID) }
+            }
 
             // Extract only Sendable values before leaving this context's scope, then plan.
             let snapshots = feeds.map {

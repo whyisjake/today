@@ -521,6 +521,8 @@ Each unit ships on its own. U2 is pure bug-fixing and can go out immediately; U3
 
 ### U9. "Not Responding" group for persistently failing feeds
 
+> **Status (2026-12-04): implemented, not yet built or run on device.** Retry Now reuses the background sync restricted to one feed (`syncAllFeeds(onlyFeedIDs:)`, user-initiated policy, no OPML) rather than the legacy main-actor `FeedManager.syncFeed`, so health is updated the same way as every other pass. Retry is offered in the row's context menu and trailing swipe actions, and is disabled while any sync runs. Rows keep their normal navigation, edit and delete.
+
 **Goal:** Make backed-off feeds visible and recoverable, per the user's answer to Q4: move them into their own group in the Feeds list instead of silently skipping them.
 
 **Requirements:** R6

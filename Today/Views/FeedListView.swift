@@ -138,6 +138,17 @@ struct FeedListView: View {
         return filtered.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
+    /// Feeds that have failed `Feed.notRespondingThreshold` times in a row, shown in their own
+    /// group at the bottom rather than hidden. Sync still retries them on its backoff, and on
+    /// every manual sync; one success moves a feed back on its own.
+    private var notRespondingFeeds: [Feed] {
+        visibleFeeds.filter(\.isNotResponding)
+    }
+
+    private var respondingFeeds: [Feed] {
+        visibleFeeds.filter { !$0.isNotResponding }
+    }
+
     // Check if there are any Alt feeds
     private var hasAltFeeds: Bool {
         feeds.contains { $0.category.lowercased() == "alt" }
@@ -267,8 +278,20 @@ struct FeedListView: View {
                 }
             }
 
-            ForEach(visibleFeeds) { feed in
+            ForEach(respondingFeeds) { feed in
                 feedRow(for: feed)
+            }
+
+            if !notRespondingFeeds.isEmpty {
+                Section {
+                    ForEach(notRespondingFeeds) { feed in
+                        feedRow(for: feed)
+                    }
+                } header: {
+                    Text("Not Responding")
+                } footer: {
+                    Text("These feeds have failed repeatedly, so they're checked less often — about once a day — and on every manual sync. Retry, edit or delete them from the row's menu.")
+                }
             }
 
             // Show toggle button at bottom if Alt feeds exist
@@ -360,10 +383,23 @@ struct FeedListView: View {
                 }
 
                 if let lastFetched = feed.lastFetched {
-                    Text("Last synced: \(lastFetched, style: .relative)")
+                    Text(feed.isNotResponding
+                         ? "Last worked: \(lastFetched, style: .relative) ago"
+                         : "Last synced: \(lastFetched, style: .relative)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if feed.isNotResponding {
+                    Text("Has never synced")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            if feed.isNotResponding {
+                Label(feed.lastSyncError ?? "Not responding", systemImage: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -371,6 +407,10 @@ struct FeedListView: View {
 
     @ViewBuilder
     private func feedContextMenu(for feed: Feed) -> some View {
+        if feed.isNotResponding {
+            retryButton(for: feed)
+        }
+
         Button {
             editingFeedID = feed.id
         } label: {
@@ -398,6 +438,22 @@ struct FeedListView: View {
             Label("Edit", systemImage: "pencil")
         }
         .tint(.blue)
+
+        if feed.isNotResponding {
+            retryButton(for: feed)
+                .tint(.orange)
+        }
+    }
+
+    /// Fetch one not-responding feed now, ignoring its backoff. Disabled while any sync runs,
+    /// since the sync manager runs one pass at a time and would skip this request.
+    private func retryButton(for feed: Feed) -> some View {
+        Button {
+            BackgroundSyncManager.shared.retryFeeds([feed.persistentModelID])
+        } label: {
+            Label("Retry Now", systemImage: "arrow.clockwise")
+        }
+        .disabled(syncManager.isSyncInProgress)
     }
 
     @ToolbarContentBuilder

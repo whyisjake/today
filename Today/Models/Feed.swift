@@ -62,6 +62,18 @@ final class Feed {
         self.articles = []
     }
     
+    /// Consecutive failures after which a feed moves to the Feeds list's "Not Responding"
+    /// group. With `SyncPlanner`'s backoff, five failures means it has been failing for
+    /// several hours; one success resets the count and moves it back.
+    static let notRespondingThreshold = 5
+
+    /// Derived, not stored, and deliberately separate from `isActive`: OPML sync owns that
+    /// flag (it deactivates feeds removed from a subscription), so reusing it would let OPML
+    /// re-activate a dead feed or let sync health deactivate an OPML-managed one.
+    var isNotResponding: Bool {
+        (consecutiveSyncFailureCount ?? 0) >= Self.notRespondingThreshold
+    }
+
     /// Returns true if this feed is from Reddit
     var isRedditFeed: Bool {
         return url.contains("reddit.com/r/") && url.hasSuffix(".rss")

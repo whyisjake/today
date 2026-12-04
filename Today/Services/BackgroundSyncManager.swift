@@ -143,7 +143,10 @@ class BackgroundSyncManager: ObservableObject {
     /// Parsing and insertion run entirely off the main thread via BackgroundFeedSync
     @MainActor
     @discardableResult
-    func performBackgroundSync(policy: SyncPolicy = .userInitiated) async -> SyncPassResult {
+    func performBackgroundSync(
+        policy: SyncPolicy = .userInitiated,
+        onlyFeedIDs: Set<PersistentIdentifier>? = nil
+    ) async -> SyncPassResult {
         // Check the container *before* taking the in-progress flag. The old order took the
         // flag, then returned on a nil container without clearing it — wedging every later
         // sync, manual ones included, until the app was killed. A background launch hit this
@@ -157,7 +160,9 @@ class BackgroundSyncManager: ObservableObject {
         defer { isSyncInProgress = false }
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
-        let outcome = await BackgroundFeedSync.syncAllFeeds(container: container, policy: policy)
+        let outcome = await BackgroundFeedSync.syncAllFeeds(
+            container: container, policy: policy, onlyFeedIDs: onlyFeedIDs
+        )
 
         // The OPML managers stay main-actor because they own @Published state and
         // mainContext, but their expensive stages no longer run there: fetch, XML parse,
@@ -167,7 +172,7 @@ class BackgroundSyncManager: ObservableObject {
         // Skipped when the pass was cancelled: it is network work that cannot finish inside
         // an expired BGTask, and the next full pass picks it up. Automatic passes also skip
         // it when no feed was due, so a launch with fresh content does no network at all.
-        let opmlDue = policy == .userInitiated || outcome.attempted > 0
+        let opmlDue = onlyFeedIDs == nil && (policy == .userInitiated || outcome.attempted > 0)
         if policy.runsOPML && opmlDue && !outcome.cancelled && !Task.isCancelled {
             await Perf.measureAsync(.syncOPML) {
                 await syncOPMLSubscriptions(container: container)
@@ -194,6 +199,14 @@ class BackgroundSyncManager: ObservableObject {
     func triggerManualSync(policy: SyncPolicy = .userInitiated) {
         Task {
             await self.performBackgroundSync(policy: policy)
+        }
+    }
+
+    /// Fetch just these feeds now, ignoring staleness and backoff — "Retry Now" on a feed in
+    /// the Not Responding group. A success clears its failure count and moves it back.
+    func retryFeeds(_ ids: Set<PersistentIdentifier>) {
+        Task {
+            await self.performBackgroundSync(policy: .userInitiated, onlyFeedIDs: ids)
         }
     }
 }
