@@ -46,6 +46,7 @@ extension FocusedValues {
 @main
 struct TodayApp: App {
     @AppStorage("accentColor") private var accentColor: AccentColorOption = .orange
+    @Environment(\.scenePhase) private var scenePhase
     
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
@@ -156,6 +157,15 @@ struct TodayApp: App {
                     // Check if we need to sync on launch (content older than 2 hours).
                     // Delay increased to 1500ms to ensure first frame and @Query fetches complete.
                     checkAndSyncIfNeeded()
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    // Coming back to the app after the two-hour gate has lapsed syncs without
+                    // the reader having to pull. Same trigger as launch, so the activation
+                    // that accompanies a cold launch joins the launch sync instead of
+                    // starting a second one. On macOS this sits alongside the hourly timer.
+                    if newPhase == .active {
+                        checkAndSyncIfNeeded()
+                    }
                 }
                 #if os(macOS)
                 .frame(minWidth: 900, minHeight: 600)
@@ -291,26 +301,29 @@ struct TodayApp: App {
         #endif
     }
 
+    /// Launch and every later activation come through here. The gate, the one-sync-at-a-time
+    /// rule and the launch-only delay all live in `BackgroundSyncManager.syncIfStale`.
     @MainActor
     private func checkAndSyncIfNeeded() {
+        // Assigned in `onAppear` as well; repeated so an activation never depends on ordering.
+        BackgroundSyncManager.shared.modelContainer = sharedModelContainer
+
         #if DEBUG
         // A pending stale-store run clears the sync date itself, but may not have got there
-        // yet, so it counts as "needs sync" on its own.
-        let staleStoreRun = StaleStoreHarness.launchRun
-        guard staleStoreRun != nil || FeedManager.needsSync() else { return }
-        #else
-        guard FeedManager.needsSync() else { return }
+        // yet, so it counts as "needs sync" on its own — once. Taking it here keeps later
+        // activations in the same process on the ordinary two-hour gate.
+        if let staleStoreRun = StaleStoreHarness.launchRun {
+            StaleStoreHarness.launchRun = nil
+            BackgroundSyncManager.shared.syncIfStale(
+                needsSync: { true },
+                // The harness must have finished before the sync reads the feeds' cache headers.
+                after: { _ = await staleStoreRun.value }
+            )
+            return
+        }
         #endif
 
-        // Delay sync to let first frame and @Query fetches complete before network work begins
-        Task.detached(priority: .utility) {
-            #if DEBUG
-            // The harness must have finished before the sync reads the feeds' cache headers.
-            _ = await staleStoreRun?.value
-            #endif
-            try? await Task.sleep(for: .milliseconds(1500))
-            await BackgroundSyncManager.shared.triggerManualSync()
-        }
+        BackgroundSyncManager.shared.syncIfStale()
     }
     
     @MainActor

@@ -548,21 +548,13 @@ struct TodayView: View {
     }
 
     private func refreshFeeds() async {
-        // Prevent multiple overlapping syncs
-        guard !syncManager.isSyncInProgress else {
-            return
-        }
-
         isRefreshing = true
 
-        // Use BackgroundSyncManager for off-main-thread sync
-        BackgroundSyncManager.shared.triggerManualSync()
-
-        // Wait for sync to complete by observing isSyncInProgress
-        // This provides better UX than hardcoded delays
-        while syncManager.isSyncInProgress {
-            try? await Task.sleep(for: .milliseconds(100))
-        }
+        // Returns when the sync this started, or the one already running that it joined,
+        // has finished — so the indicator stays up until articles have landed. Overlap is
+        // handled there too: a pull during a sync waits on that sync, it does not start
+        // another.
+        await syncManager.syncAndWait()
 
         // Keep refresh indicator visible for a moment so user sees it completed
         try? await Task.sleep(for: .milliseconds(300))
