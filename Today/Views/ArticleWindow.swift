@@ -14,27 +14,85 @@
 //  reactivity, so newly synced articles would not appear until something else forced a
 //  redraw.
 //
+//
+//  The descriptors come from `ArticleWindowState`, which builds them from a stored
+//  reference date and resolved bounds. Nothing here reads the clock, so the window moves
+//  only when the state does and not because the parent's `body` happened to run again.
+//
+//  It also hosts the probe: a second, one-row query for "is there a visible article newer
+//  than this list" (or, in the empty state, "is there a visible article at all"). It has to
+//  be a live @Query for the same reason the list is, and it lives beside the list so both
+//  are re-initialised together when the state changes.
+//
 
 import SwiftUI
 import SwiftData
 
 struct ArticleWindow<Content: View>: View {
     @Query private var articles: [Article]
+    @Query private var probe: [Article]
+    private let selection: ArticleSelection
+    private let altVisible: Bool
+    private let onProbeChange: (Bool) -> Void
     private let content: ([Article]) -> Content
 
+    /// - Parameters:
+    ///   - state: decides the list's window and what, if anything, the probe looks for.
+    ///   - daysToLoad: how far a Today window reaches back. Ignored in the fallback,
+    ///     which widens by its own lower bound.
+    ///   - onProbeChange: called with the probe's first result and again whenever it
+    ///     starts or stops finding a row. Forward it to the state as `.probeChanged`.
     init(
+        state: ArticleWindowState,
         daysToLoad: Int,
         selection: ArticleSelection,
+        altVisible: Bool,
+        onProbeChange: @escaping (Bool) -> Void,
         @ViewBuilder content: @escaping ([Article]) -> Content
     ) {
-        _articles = Query(ArticleQuery.windowDescriptor(
-            daysToLoad: daysToLoad,
-            selection: ArticleQuery.descriptorSelection(for: selection)
-        ))
+        _articles = Query(
+            state.listDescriptor(selection: selection, daysToLoad: daysToLoad)
+                ?? Self.emptyListDescriptor(at: state.referenceDate)
+        )
+        _probe = Query(
+            state.probeDescriptor(selection: selection, altVisible: altVisible)
+                ?? Self.emptyProbeDescriptor(at: state.referenceDate)
+        )
+        self.selection = selection
+        self.altVisible = altVisible
+        self.onProbeChange = onProbeChange
         self.content = content
+    }
+
+    /// The probe carries visibility in its predicate. This repeats the check in Swift on
+    /// the row it returned, for an Alt category stored in a casing the predicate does not
+    /// spell out.
+    private var probeFound: Bool {
+        probe.contains {
+            ArticleQuery.matchesAltVisibility($0, altVisible: altVisible)
+                && ArticleQuery.matchesSelection($0, selection: selection)
+        }
     }
 
     var body: some View {
         content(articles)
+            .onChange(of: probeFound, initial: true) { _, found in
+                onProbeChange(found)
+            }
+    }
+
+    // A @Query cannot be optional, so "no list" and "no probe" are queries over a date
+    // range that cannot hold a row. Both stay bounded like every other Article fetch.
+
+    private static func emptyListDescriptor(at date: Date) -> FetchDescriptor<Article> {
+        ArticleQuery.boundedWindowDescriptor(
+            from: date, through: date.addingTimeInterval(-1), selection: .all, limit: 1
+        )
+    }
+
+    private static func emptyProbeDescriptor(at date: Date) -> FetchDescriptor<Article> {
+        ArticleQuery.newerArticlesProbeDescriptor(
+            after: date, selection: .all, altVisible: false, now: date
+        )
     }
 }
