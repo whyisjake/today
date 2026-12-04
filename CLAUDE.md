@@ -37,7 +37,7 @@ open Today.xcodeproj
 Models are located in `Today/Models/`:
 - **Feed.swift**: RSS feed subscriptions with title, URL, category, and relationship to articles. Uses `@Relationship(deleteRule: .cascade)` to auto-delete articles when feed is deleted.
 - **Article.swift**: Individual RSS articles with metadata (title, link, description, published date, author, guid). Includes `isRead`, `isFavorite`, and `aiSummary` properties.
-- **ModelContainer**: Initialized in `TodayApp.swift` with schema containing `Feed` and `Article`. Configured for persistent storage.
+- **ModelContainer**: Initialized in `TodayApp.swift` with schema containing `Feed`, `Article` and `OPMLSubscription`. Configured for persistent storage.
 
 ### Service Layer
 Services are located in `Today/Services/`:
@@ -48,7 +48,8 @@ Services are located in `Today/Services/`:
 
 ### View Layer
 Views are located in `Today/Views/`:
-- **TodayView.swift**: Main article list with category filtering, search, and 7-day time window. Uses `@Query` with sort descriptors for reactive data updates.
+- **TodayView.swift**: Main article list with category filtering and search. The list itself is `ArticleWindow` (`Views/ArticleWindow.swift`), which runs the bounded `@Query` built by `ArticleQuery`.
+- **ArticleWindowState.swift**: Decides which window a list shows. A value type with one transition function (`handle(_:)`) and no view, store or clock dependency, pinned by `TodayTests/ArticleWindowStateTests.swift`. When the normal window has no visible article the list shows the most recent day that has one, titled "Latest from <date>", instead of an empty screen. That list holds still while a sync runs and offers a "New articles" control; it moves to the newer content on a tap, or by itself when a sync ends with the reader at the top and nothing opened. Used by the compact Today list and by the sidebar's Today column (`SidebarContentView` in `ContentView.swift`). The window itself is resolved by `ArticleQuery.resolveWindow`.
 - **FeedListView.swift**: Feed management interface with add/remove/sync capabilities. Uses `@StateObject` for FeedManager lifecycle.
 - **AIChatView.swift**: Chat-style interface for AI interactions. Maintains conversation history with `ChatMessage` structs.
 
@@ -90,10 +91,45 @@ is the callee. Use **`@concurrent`** to force the global executor:
 Pure helpers called from background code need plain `nonisolated` (see
 `String.strippingHTML`, `Article.computeIsMinimalContent`).
 
-**Verify, don't assume.** `BackgroundFeedSync.syncAllFeeds` and `insertArticlesInChunks` open
-with `assert(!Thread.isMainThread)` in DEBUG for exactly this reason. If you add background
-work, add the same guard — annotations that look right and do nothing are the failure mode
-here.
+**Verify, don't assume.** `BackgroundFeedSync.syncAllFeeds`, `insertArticlesInChunks` and
+`OPMLSubscriptionManager.fetchAndParse` open with `assert(!Thread.isMainThread)` in DEBUG for
+exactly this reason — annotations that look right and do nothing are the failure mode here.
+
+**An entry-point assert does not cover what the entry point calls.** Those asserts passed for
+months while every feed parse ran on the main thread: the `@concurrent` entry really was
+off-main, and the hop happened a few lines later, at the call into an unannotated (so
+main-actor) parser. Put the guard *inside the work*:
+
+- The four parsers (`RSSParser`, `JSONFeedParser`, `RedditJSONParser`, `OPMLParser`),
+  `Texturizer`, `ConditionalHTTPClient`, `FeedURLNormalizer` and `BackgroundFeedSync` are
+  `nonisolated`, as are the value types they pass around.
+- `SyncIsolation` (in `Today/Services/BackgroundSyncActor.swift`) is a task-local marker,
+  `isSyncPipeline`, set for the duration of `syncAllFeeds` and `fetchAndParse`. Each parse
+  entry and `Texturizer.texturize` starts with `SyncIsolation.assertOffMainDuringSync(_:)`,
+  which traps in DEBUG only when the marker is set *and* the thread is main. The same code
+  called from a view outside a sync is unaffected.
+- If you add work that a sync calls, mark it `nonisolated` and give it the same guard, in
+  the callee. `TodayTests/SyncIsolationTests.swift` blocks the main thread and requires each
+  stage to finish regardless; add a case there.
+- The `sync-feed-parse` signpost ends with `main=true|false`, read inside the parser.
+- The compiler names every such hop. A **clean** build must print nothing for:
+
+```bash
+xcodebuild clean build -project Today.xcodeproj -scheme Today \
+  -destination 'platform=iOS Simulator,name=iPhone 17' 2>&1 \
+  | grep -E '(BackgroundSyncActor|OPMLSubscriptionManager|RSSParser|JSONFeedParser|RedditJSONParser|OPMLParser|Texturizer|ConditionalHTTPClient|PerformanceSignposts|DatabaseMigration|FeedURLNormalizer)\.swift.*actor-isolated'
+```
+
+  Incremental builds do not repeat warnings, so the `clean` is required.
+
+`Perf` and `PerfPhase` are `nonisolated` too, so wrapping background work in a signpost does
+not itself pull that work onto the main actor.
+
+**Saves are batched during insertion.** Every save refreshes each `@Query` on the main
+context. `insertArticlesInChunks` flushes every `articleFeedsPerSave` (5) article-bearing
+feeds; feeds with nothing new and feed health go out with the final flush, which also runs
+on cancellation. It returns an `InsertionSummary` whose `saveCount` is pinned in
+`TodayTests/SyncOutcomeTests.swift`.
 
 ---
 
@@ -115,6 +151,11 @@ here.
 with `ArticleQuery` rather than by hand, so filter semantics stay identical across the iOS
 list, the sidebar and the feed views. Add `relationshipKeyPathsForPrefetching: [\.feed]`
 whenever the results touch `article.feed`.
+
+Two known exceptions remain: `TodayView.markAllAsRead()` and
+`TodayApp.markAllArticlesAsRead()` fetch every unread article with no limit, on the main
+context (about 700 ms for 7,291 unread on a simulator; see `docs/performance-baseline.md`).
+Do not copy them.
 
 **`#Index` only applies to newly created stores.** SwiftData's lightweight migration does not
 add indexes to an existing store, so upgrading users run unindexed until a `VersionedSchema`
@@ -150,6 +191,7 @@ DEBUG launch arguments (see `TodayApp.init`):
 | `-SeedLargeStore` | Generate a large store; `-SeedFeedCount`, `-SeedArticlesPerFeed` |
 | `-ForceSyncOnLaunch` | Clear the sync date so this launch syncs |
 | `-ResetArticlesOnLaunch` | Delete all articles and reset sync state |
+| `-SimulateStaleDays N` | Reproduce "N days away": delete articles published in the last N days and clear every feed's cache headers and the sync date, off-main, before the launch sync. **Destructive — iOS Simulator only; never pass it to the macOS app, which would run it against the real store.** |
 
 ```bash
 xcrun simctl spawn <device> log stream --style compact --level debug \
@@ -175,7 +217,7 @@ Baselines and method: `docs/performance-baseline.md`.
 ### Adding New Models
 When adding new SwiftData models:
 1. Create the model class with `@Model` macro
-2. Add it to the schema array in `TodayApp.swift:14-17`
+2. Add it to the `Schema([...])` array in `TodayApp.swift` (`sharedModelContainer`)
 3. The ModelContainer will handle migrations automatically for simple schema changes
 
 ### Working with RSS Feeds
@@ -194,6 +236,14 @@ When adding new SwiftData models:
 - Must add `com.today.feedsync` to "Permitted background task scheduler identifiers" in Info.plist
 - iOS controls when background tasks actually run (for battery optimization)
 - Test with Debug > Simulate Background Fetch in Xcode
+- Background refresh is not the only trigger. `BackgroundSyncManager.syncIfStale()` is the
+  one entry for launch and for every later scene activation (`TodayApp` observes
+  `scenePhase`): it applies the two-hour `FeedManager.needsSync()` gate, joins a sync already
+  pending rather than starting a second, and delays the first activation by 1.5 s so the
+  first frame is not competing with it. macOS keeps its hourly timer alongside.
+- Pull-to-refresh awaits `BackgroundSyncManager.syncAndWait()`, which returns when the sync
+  it started or joined has finished. Do not poll `isSyncInProgress`: the spawned task may not
+  have claimed the flag yet, which is how the refresh indicator used to vanish early.
 
 ### Working with SwiftData
 - Access model context via `@Environment(\.modelContext)`
@@ -220,7 +270,7 @@ testable without network.
 
 ### Common Tasks
 - **Test RSS parsing**: Use `RSSFeedService.shared.fetchFeed(url:)` in a test
-- **Manually trigger sync**: `BackgroundSyncManager.shared.triggerManualSync()` (the `FeedManager.syncAllFeeds()` path still exists but is legacy)
+- **Manually trigger sync**: `BackgroundSyncManager.shared.triggerManualSync()`, or `await BackgroundSyncManager.shared.syncAndWait()` when the caller needs to know it finished (the `FeedManager.syncAllFeeds()` path still exists but is legacy)
 - **Simulate background fetch**: Debug menu > Simulate Background Fetch (app must be running)
 - **Reset all data**: Delete app and reinstall, or clear in Settings > General > iPhone Storage
 
