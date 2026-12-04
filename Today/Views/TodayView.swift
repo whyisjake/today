@@ -234,6 +234,10 @@ struct TodayView: View {
                                             // Open in default browser (Safari)
                                             if let url = article.articleURL {
                                                 openURL(url)
+                                                // In-app opens record this via navigationState;
+                                                // Safari opens must too, or the list can move
+                                                // on sceneBecameActive when the reader returns.
+                                                send(.articleOpened)
                                                 article.isRead = true
                                                 try? modelContext.save()
                                             }

@@ -256,6 +256,35 @@ enum SidebarLaunchAutoSelect: Equatable {
     }
 }
 
+/// Where previous and next go from the open article.
+///
+/// The open article can be missing from the list: the launch auto-select picks from
+/// "Latest from <date>", and a catch-up sync can then move the list to newer articles
+/// without touching the selection. Previous and next then go to the first article of the
+/// list, rather than doing nothing.
+enum ArticleNavigation {
+    enum Direction {
+        case previous
+        case next
+    }
+
+    /// The index to select, or nil when there is nowhere to go.
+    nonisolated static func targetIndex<ID: Equatable>(
+        _ direction: Direction,
+        ids: [ID],
+        currentID: ID
+    ) -> Int? {
+        guard !ids.isEmpty else { return nil }
+        guard let index = ids.firstIndex(of: currentID) else { return 0 }
+        switch direction {
+        case .previous:
+            return index > 0 ? index - 1 : nil
+        case .next:
+            return index < ids.count - 1 ? index + 1 : nil
+        }
+    }
+}
+
 /// The three columns. Reads the Today rows it is handed and reports events upwards; it
 /// holds no window state of its own.
 struct SidebarSplitView: View {
@@ -410,25 +439,27 @@ struct SidebarSplitView: View {
     private func navigateToNextArticle() {
         guard let current = selectedArticle else { return }
         let list = currentArticlesList(todayRows: recentArticles)
-        guard let currentIndex = list.firstIndex(where: { $0.id == current.id }),
-              currentIndex < list.count - 1 else {
+        guard let target = ArticleNavigation.targetIndex(
+            .next, ids: list.map(\.id), currentID: current.id
+        ) else {
             return
         }
         send(.articleOpened)
-        selectedArticle = list[currentIndex + 1]
-        logger.info("⌨️ Navigated to next article via keyboard: \(list[currentIndex + 1].title)")
+        selectedArticle = list[target]
+        logger.info("⌨️ Navigated to next article via keyboard: \(list[target].title)")
     }
 
     private func navigateToPreviousArticle() {
         guard let current = selectedArticle else { return }
         let list = currentArticlesList(todayRows: recentArticles)
-        guard let currentIndex = list.firstIndex(where: { $0.id == current.id }),
-              currentIndex > 0 else {
+        guard let target = ArticleNavigation.targetIndex(
+            .previous, ids: list.map(\.id), currentID: current.id
+        ) else {
             return
         }
         send(.articleOpened)
-        selectedArticle = list[currentIndex - 1]
-        logger.info("⌨️ Navigated to previous article via keyboard: \(list[currentIndex - 1].title)")
+        selectedArticle = list[target]
+        logger.info("⌨️ Navigated to previous article via keyboard: \(list[target].title)")
     }
 
     /// Articles for the sidebar's Today list: whatever window `SidebarContentView`
@@ -1140,19 +1171,16 @@ struct ArticleDetailColumn: View {
     @Environment(\.modelContext) private var modelContext
     @State private var isAtBottom = false
 
-    // Find current article index and compute previous/next
-    private var currentIndex: Int? {
-        articles.firstIndex(where: { $0.id == article.id })
-    }
-
+    // Previous and next. When the article is not in the list, both go to its first article
+    // (see ArticleNavigation).
     private var previousArticle: Article? {
-        guard let index = currentIndex, index > 0 else { return nil }
-        return articles[index - 1]
+        ArticleNavigation.targetIndex(.previous, ids: articles.map(\.id), currentID: article.id)
+            .map { articles[$0] }
     }
 
     private var nextArticle: Article? {
-        guard let index = currentIndex, index < articles.count - 1 else { return nil }
-        return articles[index + 1]
+        ArticleNavigation.targetIndex(.next, ids: articles.map(\.id), currentID: article.id)
+            .map { articles[$0] }
     }
     
     private func handleSpaceBarPress() {
