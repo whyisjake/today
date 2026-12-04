@@ -302,7 +302,8 @@ struct ArticleWindowState: Equatable {
 
     // MARK: - Queries
 
-    /// Lower bound of the compact Today list's normal window: 00:00 yesterday. Podcasts
+    /// Lower bound of the compact Today list's normal window: 00:00 yesterday. The sidebar
+    /// has its own, further down. Podcasts
     /// have no date window, so every episode is inside it.
     static func normalWindowStart(
         selection: ArticleSelection,
@@ -335,6 +336,63 @@ struct ArticleWindowState: Equatable {
             return ArticleQuery.boundedWindowDescriptor(
                 from: bounds.lowerBound, through: bounds.anchor, selection: fetched
             )
+        }
+    }
+
+    // MARK: - Rolling window (sidebar)
+
+    /// Lower bound of a rolling normal window: exactly `daysBack` days before `now`, with
+    /// no rounding to midnight. The sidebar's Today column uses 7.
+    static func rollingWindowStart(
+        daysBack: Int,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> Date {
+        calendar.date(byAdding: .day, value: -daysBack, to: now) ?? now
+    }
+
+    /// `listDescriptor` for a surface whose normal window is the rolling `daysBack` days
+    /// and which always shows every category, or `nil` when there is no list to show.
+    ///
+    /// The Today fetch reaches a day further back than the window (see
+    /// `ArticleQuery.rollingWindowDescriptor`), so its rows go through
+    /// `rollingWindowArticles` before they are shown.
+    func rollingListDescriptor(
+        daysBack: Int,
+        calendar: Calendar = .current
+    ) -> FetchDescriptor<Article>? {
+        switch mode {
+        case .resolving, .empty:
+            return nil
+        case .today:
+            return ArticleQuery.rollingWindowDescriptor(
+                daysBack: daysBack, now: referenceDate, calendar: calendar
+            )
+        case .latest(let bounds):
+            return ArticleQuery.boundedWindowDescriptor(
+                from: bounds.lowerBound, through: bounds.anchor, selection: .all
+            )
+        }
+    }
+
+    /// The rows of `rollingListDescriptor` that the list shows: Alt visibility, and in
+    /// Today the exact rolling cutoff.
+    ///
+    /// The cutoff is taken from the reference date, never the clock. The resolver decided
+    /// "Today" against that same date, so the two cannot disagree and leave a Today list
+    /// with no rows in it, and the window moves only when the state does.
+    func rollingWindowArticles(
+        _ fetched: [Article],
+        daysBack: Int,
+        altVisible: Bool,
+        calendar: Calendar = .current
+    ) -> [Article] {
+        let cutsAtWindowStart = mode == .today
+        return fetched.filter { article in
+            ArticleQuery.matchesAltVisibility(article, altVisible: altVisible)
+                && (!cutsAtWindowStart || ArticleQuery.isWithinRollingWindow(
+                    article, daysBack: daysBack, now: referenceDate, calendar: calendar
+                ))
         }
     }
 

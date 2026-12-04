@@ -8,6 +8,7 @@
 import SwiftUI
 import SwiftData
 import OSLog
+import Combine
 
 private let logger = Logger(subsystem: "com.today.app", category: "ContentView")
 
@@ -118,22 +119,27 @@ struct CompactContentView: View {
 #endif
 
 // MARK: - Sidebar Layout (iPad/Mac) - Three Column
+
+/// Owns the sidebar's article window: which days the Today column shows and when that may
+/// change. See ArticleWindowState.
+///
+/// The normal window is the rolling 7 days. After a longer gap it is empty, and the column
+/// shows "Latest from <date>" instead of a blank list, exactly as the compact Today list
+/// does against its own window.
+///
+/// The state lives here, one level above the split view, because the window's rows are
+/// read by all three columns' worth of code: the list, the detail column's previous and
+/// next, and the launch auto-select. `ArticleWindow` re-runs the fetch whenever the state
+/// changes and hands the rows down, which a `@Query` declared in the split view itself
+/// could not do: its descriptor is built in `init`, out of reach of view state.
 struct SidebarContentView: View {
     let modelContext: ModelContext
-    @Query(sort: \Feed.title) private var feeds: [Feed]
-
-    /// Bounded to the sidebar's rolling 7-day window rather than the whole table.
-    /// The exact cutoff is re-applied in `recentArticles` so it cannot drift.
-    @Query private var windowArticles: [Article]
-
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("showAltCategory") private var showAltFeeds = false
-    @AppStorage("accentColor") private var accentColor: AccentColorOption = .orange
-    @State private var selectedSidebarItem: SidebarItem? = .today
-    @State private var selectedArticle: Article?
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @StateObject private var audioPlayer = ArticleAudioPlayer.shared
-    @StateObject private var podcastPlayer = PodcastAudioPlayer.shared
-    @FocusState private var detailColumnFocused: Bool
+    @ObservedObject private var syncManager = BackgroundSyncManager.shared
+
+    /// Changed only through `send(_:)`.
+    @State private var windowState = ArticleWindowState(referenceDate: .now)
 
     enum SidebarItem: Hashable {
         case today
@@ -144,13 +150,173 @@ struct SidebarContentView: View {
     }
 
     /// The rolling window the sidebar's Today list shows.
-    private static let recentWindowDays = 7
+    static let recentWindowDays = 7
 
     init(modelContext: ModelContext) {
         self.modelContext = modelContext
-        _windowArticles = Query(
-            ArticleQuery.rollingWindowDescriptor(daysBack: Self.recentWindowDays)
+    }
+
+    var body: some View {
+        ArticleWindow(
+            list: windowState.rollingListDescriptor(daysBack: Self.recentWindowDays),
+            state: windowState,
+            selection: .all,
+            altVisible: showAltFeeds,
+            onProbeChange: { send(.probeChanged(found: $0)) }
+        ) { window in
+            SidebarSplitView(
+                modelContext: modelContext,
+                windowArticles: window,
+                windowState: windowState,
+                send: send,
+                loadPrevious: loadPrevious
+            )
+        }
+        // The moments the window may move, as in TodayView. Each is an event; the state
+        // decides whether it means a re-resolve.
+        .task {
+            if syncManager.isSyncInProgress {
+                send(.syncStarted(now: .now))
+            }
+            send(.sceneBecameActive(now: .now, calendar: .current))
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                send(.sceneBecameActive(now: .now, calendar: .current))
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            send(.dayChanged(now: .now))
+        }
+        .onChange(of: syncManager.isSyncInProgress) { _, isSyncing in
+            send(isSyncing ? .syncStarted(now: .now) : .syncEnded(now: .now))
+        }
+        .onChange(of: showAltFeeds) { _, _ in
+            send(.visibilityChanged)
+        }
+    }
+
+    /// The only way the window state changes. Runs the resolver when the state asks.
+    private func send(_ event: ArticleWindowState.Event) {
+        var next = windowState
+        let effect = next.handle(event)
+        // Most events change nothing; skip the write so they do not invalidate the view.
+        if next != windowState {
+            windowState = next
+        }
+        if effect == .resolve {
+            resolveWindow()
+        }
+    }
+
+    /// One bounded fetch on the main context. The mode, bounds and reference date are
+    /// replaced together, so the column goes from one window to the next with no empty
+    /// state between.
+    private func resolveWindow() {
+        let now = Date.now
+        let resolution = ArticleQuery.resolveWindow(
+            in: modelContext,
+            selection: .all,
+            altVisible: showAltFeeds,
+            windowStart: ArticleWindowState.rollingWindowStart(
+                daysBack: Self.recentWindowDays, now: now
+            ),
+            now: now
         )
+        var next = windowState
+        next.handle(.resolved(resolution, selection: .all, now: now))
+        if next != windowState {
+            windowState = next
+        }
+    }
+
+    /// In "Latest from <date>", the previous day that has visible articles.
+    private func loadPrevious() {
+        guard let bounds = windowState.fallbackBounds else { return }
+        let previous = ArticleQuery.resolveWindow(
+            in: modelContext,
+            selection: .all,
+            altVisible: showAltFeeds,
+            windowStart: .distantPast,
+            now: windowState.referenceDate,
+            before: bounds.lowerBound
+        )
+        send(.loadedPrevious(previous))
+    }
+}
+
+/// What the launch auto-select should do now.
+///
+/// The sidebar selects the first article once, for the first window it shows. Every later
+/// change of window must leave the selection alone: selecting an article opens it, and
+/// opening it marks it read.
+enum SidebarLaunchAutoSelect: Equatable {
+    /// The first window, or its rows, has not landed yet.
+    case wait
+    case selectFirst
+    /// Launch is over. Nothing is selected automatically from here on.
+    case close
+
+    static func decide(
+        mode: ArticleWindowState.Mode,
+        hasRows: Bool,
+        hasSelection: Bool
+    ) -> SidebarLaunchAutoSelect {
+        if hasSelection { return .close }
+        switch mode {
+        case .resolving:
+            return .wait
+        case .empty:
+            // Articles that arrive later arrive as a change of window.
+            return .close
+        case .today, .latest:
+            return hasRows ? .selectFirst : .wait
+        }
+    }
+}
+
+/// The three columns. Reads the Today rows it is handed and reports events upwards; it
+/// holds no window state of its own.
+struct SidebarSplitView: View {
+    typealias SidebarItem = SidebarContentView.SidebarItem
+
+    let modelContext: ModelContext
+    /// Rows fetched for the current window by `SidebarContentView`.
+    let windowArticles: [Article]
+    let windowState: ArticleWindowState
+    let send: (ArticleWindowState.Event) -> Void
+    let loadPrevious: () -> Void
+
+    @Query(sort: \Feed.title) private var feeds: [Feed]
+    @ObservedObject private var syncManager = BackgroundSyncManager.shared
+
+    /// Open from launch until the first window has been shown. See SidebarLaunchAutoSelect.
+    @State private var launchAutoSelectPending = true
+
+    @AppStorage("showAltCategory") private var showAltFeeds = false
+    @AppStorage("accentColor") private var accentColor: AccentColorOption = .orange
+    @State private var selectedSidebarItem: SidebarItem? = .today
+    @State private var selectedArticle: Article?
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @StateObject private var audioPlayer = ArticleAudioPlayer.shared
+    @StateObject private var podcastPlayer = PodcastAudioPlayer.shared
+    @FocusState private var detailColumnFocused: Bool
+
+    init(
+        modelContext: ModelContext,
+        windowArticles: [Article],
+        windowState: ArticleWindowState,
+        send: @escaping (ArticleWindowState.Event) -> Void,
+        loadPrevious: @escaping () -> Void
+    ) {
+        self.modelContext = modelContext
+        self.windowArticles = windowArticles
+        self.windowState = windowState
+        self.send = send
+        self.loadPrevious = loadPrevious
     }
 
     private static let miniPlayerHeight: CGFloat = 120
@@ -200,23 +366,62 @@ struct SidebarContentView: View {
         .onAppear {
             logger.info("🚀 SidebarContentView appeared with \(self.feeds.count) feeds, \(self.windowArticles.count) articles in window")
         }
+        // The launch auto-select has three chances to run: now, when the first resolve
+        // lands, and when that window's rows arrive.
         .task {
-            // Auto-select first article on launch (macOS)
-            if selectedArticle == nil, let firstArticle = recentArticles.first {
+            autoSelectForLaunch()
+        }
+        .onChange(of: windowState.mode) { _, _ in
+            autoSelectForLaunch()
+        }
+        .onChange(of: recentArticles.isEmpty) { _, isEmpty in
+            if isEmpty {
+                // The window emptied underneath the list (a feed was deleted, say, or Alt
+                // was switched), judged before the column's own filter and search.
+                send(.windowEmptied)
+            } else {
+                autoSelectForLaunch()
+            }
+        }
+    }
+
+    /// Selects the first article of the first window shown, once.
+    ///
+    /// This used to run whenever the window's row count went from zero to something, which
+    /// a change of window does too. It writes `selectedArticle` directly rather than
+    /// through `readerSelection`, so it does not count as the reader opening an article.
+    private func autoSelectForLaunch() {
+        guard launchAutoSelectPending else { return }
+        let rows = recentArticles
+        switch SidebarLaunchAutoSelect.decide(
+            mode: windowState.mode, hasRows: !rows.isEmpty, hasSelection: selectedArticle != nil
+        ) {
+        case .wait:
+            break
+        case .close:
+            launchAutoSelectPending = false
+        case .selectFirst:
+            launchAutoSelectPending = false
+            if let firstArticle = rows.first {
                 selectedArticle = firstArticle
                 logger.info("📄 Auto-selected first article: \(firstArticle.title)")
             }
         }
-        .onChange(of: windowArticles.count) { oldCount, newCount in
-            // Auto-select first article when articles first load (macOS). No cache to
-            // refresh any more — recentArticles is derived from the bounded query.
-            if oldCount == 0 && newCount > 0 && selectedArticle == nil {
-                if let firstArticle = recentArticles.first {
-                    selectedArticle = firstArticle
-                    logger.info("📄 Auto-selected first article after load: \(firstArticle.title)")
+    }
+
+    /// `selectedArticle` for the reader's own choices: a row, previous or next. Opening an
+    /// article this way is what stops "Latest from <date>" moving to newer articles by
+    /// itself.
+    private var readerSelection: Binding<Article?> {
+        Binding(
+            get: { selectedArticle },
+            set: { newValue in
+                if let newValue, newValue.id != selectedArticle?.id {
+                    send(.articleOpened)
                 }
+                selectedArticle = newValue
             }
-        }
+        )
     }
 
     // MARK: - Navigation Helpers
@@ -227,6 +432,7 @@ struct SidebarContentView: View {
               currentIndex < currentArticlesList.count - 1 else {
             return
         }
+        send(.articleOpened)
         selectedArticle = currentArticlesList[currentIndex + 1]
         logger.info("⌨️ Navigated to next article via keyboard: \(self.currentArticlesList[currentIndex + 1].title)")
     }
@@ -237,6 +443,7 @@ struct SidebarContentView: View {
               currentIndex > 0 else {
             return
         }
+        send(.articleOpened)
         selectedArticle = currentArticlesList[currentIndex - 1]
         logger.info("⌨️ Navigated to previous article via keyboard: \(self.currentArticlesList[currentIndex - 1].title)")
     }
@@ -249,13 +456,52 @@ struct SidebarContentView: View {
     /// window there is nothing expensive left to cache, and the count-keyed invalidation was
     /// itself a bug: a sync that replaced articles without changing the total served stale
     /// data indefinitely.
+    ///
+    /// The rows are whatever window `SidebarContentView` resolved: the rolling 7 days, or
+    /// the days behind "Latest from <date>".
     private var recentArticles: [Article] {
         Perf.measure(.articleListDerivation, "sidebar: \(windowArticles.count) in window") {
-            windowArticles.filter { article in
-                ArticleQuery.isWithinRollingWindow(article, daysBack: Self.recentWindowDays)
-                    && ArticleQuery.matchesAltVisibility(article, altVisible: showAltFeeds)
-            }
+            windowState.rollingWindowArticles(
+                windowArticles,
+                daysBack: SidebarContentView.recentWindowDays,
+                altVisible: showAltFeeds
+            )
         }
+    }
+
+    /// "Today", or "Latest from <date>" while the fallback is showing.
+    private var todayTitle: String {
+        if let bounds = windowState.fallbackBounds {
+            let date = ArticleWindowState.latestDateText(
+                for: bounds.anchor, now: windowState.referenceDate
+            )
+            return String(localized: "Latest from \(date)")
+        }
+        return String(localized: "Today")
+    }
+
+    /// The Today column, in whichever window is showing.
+    private var todayColumn: some View {
+        let rows = recentArticles
+        return ArticleListColumn(
+            articles: rows,
+            title: todayTitle,
+            selectedArticle: readerSelection,
+            emptyCase: rows.isEmpty
+                ? .resolve(
+                    hasFeeds: !feeds.isEmpty,
+                    isSyncing: syncManager.isSyncInProgress,
+                    storeHasArticles: storeHasArticles
+                )
+                : .plain,
+            window: ArticleListWindow(state: windowState, send: send, loadPrevious: loadPrevious)
+        )
+    }
+
+    /// Whether the store holds any article at all, visible or not. A count, and only read
+    /// while the Today column's empty state is on screen.
+    private var storeHasArticles: Bool {
+        ((try? modelContext.fetchCount(FetchDescriptor<Article>())) ?? 0) > 0
     }
 
     // MARK: - Main Split View
@@ -288,7 +534,7 @@ struct SidebarContentView: View {
             ArticleDetailColumn(
                 article: article,
                 articles: currentArticlesList,
-                selectedArticle: $selectedArticle
+                selectedArticle: readerSelection
             )
             .id(article.id)
         } else {
@@ -306,11 +552,7 @@ struct SidebarContentView: View {
         if let selected = selectedSidebarItem {
             switch selected {
             case .today:
-                ArticleListColumn(
-                    articles: recentArticles,
-                    title: "Today",
-                    selectedArticle: $selectedArticle
-                )
+                todayColumn
             case .feeds:
                 #if os(macOS)
                 FeedListView(modelContext: modelContext, selectedArticle: $selectedArticle)
@@ -337,11 +579,7 @@ struct SidebarContentView: View {
                 SettingsView()
             }
         } else {
-            ArticleListColumn(
-                articles: recentArticles,
-                title: "Today",
-                selectedArticle: $selectedArticle
-            )
+            todayColumn
         }
     }
 
@@ -486,11 +724,48 @@ enum ArticleSort: String, CaseIterable {
 }
 
 // MARK: - Article List Column (Middle Column)
+
+/// Why a list column has no articles to show, which decides what it says.
+enum ArticleListEmptyCase: Equatable {
+    /// Nothing is subscribed.
+    case noFeeds
+    /// Feeds exist, the store is empty and a sync is running.
+    case firstSync
+    /// Feeds exist and no visible article does.
+    case nothingFetched
+    /// A list that simply has nothing in it, such as one feed's.
+    case plain
+
+    /// The case for a Today list with no visible article anywhere in the store.
+    /// `storeHasArticles` is only evaluated when it decides the answer.
+    static func resolve(
+        hasFeeds: Bool,
+        isSyncing: Bool,
+        storeHasArticles: @autoclosure () -> Bool
+    ) -> ArticleListEmptyCase {
+        if !hasFeeds { return .noFeeds }
+        if isSyncing && !storeHasArticles() { return .firstSync }
+        return .nothingFetched
+    }
+}
+
+/// Lets a list column show an article window and report the events its rows produce.
+/// Only the Today column has one. A feed's own list has no window and no fallback.
+struct ArticleListWindow {
+    let state: ArticleWindowState
+    let send: (ArticleWindowState.Event) -> Void
+    let loadPrevious: () -> Void
+}
+
 struct ArticleListColumn: View {
     let articles: [Article]
     let title: String
     @Binding var selectedArticle: Article?
+    var emptyCase: ArticleListEmptyCase = .plain
+    var window: ArticleListWindow?
     @State private var searchText = ""
+    /// The row that last reported itself as the top of the list. See TodayView.
+    @State private var firstRowID: PersistentIdentifier?
     @State private var filter: ArticleFilter = .all
     @State private var sort: ArticleSort = .newest
 
@@ -578,18 +853,43 @@ struct ArticleListColumn: View {
 
     @ViewBuilder
     private var articleList: some View {
+        if window?.state.mode == .resolving {
+            // Nothing list-shaped until the first resolve has landed, so an empty state
+            // cannot flash over a store that has articles.
+            Color.clear
+        } else if articles.isEmpty {
+            // Judged on the articles handed in, before this column's filter and search:
+            // those narrow a list that exists and are not a reason to explain an empty one.
+            emptyState
+        } else {
+            populatedList(processedArticles)
+                // A different window is a different list: start it at the top. Load
+                // Previous keeps the anchor, so it keeps the position.
+                .id(window?.state.fallbackBounds?.anchor)
+                .overlay(alignment: .top) {
+                    if let window, window.state.showsNewArticlesControl {
+                        newArticlesControl(window)
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private func populatedList(_ rows: [Article]) -> some View {
         #if os(macOS)
         // On macOS, don't use List selection binding to avoid system highlight overlay
         ScrollViewReader { proxy in
             List {
-                ForEach(processedArticles) { article in
+                ForEach(rows) { article in
                     SidebarArticleRow(article: article, isSelected: selectedArticle?.id == article.id)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             selectedArticle = article
                         }
                         .id(article.id)
+                        .modifier(firstRowTracking(article, first: rows.first))
                 }
+                loadPreviousRow
             }
             .onChange(of: selectedArticle) { _, newValue in
                 if let article = newValue {
@@ -601,13 +901,154 @@ struct ArticleListColumn: View {
         }
         #else
         List(selection: $selectedArticle) {
-            ForEach(processedArticles) { article in
+            ForEach(rows) { article in
                 SidebarArticleRow(article: article, isSelected: selectedArticle?.id == article.id)
                     .tag(article)
+                    .modifier(firstRowTracking(article, first: rows.first))
             }
+            loadPreviousRow
+        }
+        .refreshable {
+            await refresh()
         }
         #endif
     }
+
+    /// Reports whether the reader is at the top of a windowed list, which is one of the
+    /// conditions for "Latest from <date>" moving to newer articles by itself.
+    private func firstRowTracking(_ article: Article, first: Article?) -> FirstRowTracking {
+        FirstRowTracking(
+            isFirst: article.persistentModelID == first?.persistentModelID,
+            rowID: article.persistentModelID,
+            firstRowID: $firstRowID,
+            send: window?.send
+        )
+    }
+
+    private struct FirstRowTracking: ViewModifier {
+        let isFirst: Bool
+        let rowID: PersistentIdentifier
+        @Binding var firstRowID: PersistentIdentifier?
+        let send: ((ArticleWindowState.Event) -> Void)?
+
+        func body(content: Content) -> some View {
+            if let send {
+                content
+                    .onAppear {
+                        guard isFirst else { return }
+                        firstRowID = rowID
+                        // Also collapses a fallback range extended by Load Previous.
+                        send(.firstRowAppeared)
+                    }
+                    .onDisappear {
+                        // Guarded by the ID: when one list replaces another, the old
+                        // first row can go after the new one has arrived.
+                        if rowID == firstRowID {
+                            send(.firstRowDisappeared)
+                        }
+                    }
+            } else {
+                content
+            }
+        }
+    }
+
+    /// In "Latest from <date>", steps to the previous day that has visible articles.
+    /// Hidden once there is none. The rolling Today window has no such step.
+    @ViewBuilder
+    private var loadPreviousRow: some View {
+        if let window, window.state.fallbackBounds != nil, window.state.canLoadPrevious {
+            Button {
+                window.loadPrevious()
+            } label: {
+                Text("Load Previous Day")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// Shown over "Latest from <date>" once newer articles exist. The list is held still
+    /// while a sync runs, so this is how the reader moves to them.
+    private func newArticlesControl(_ window: ArticleListWindow) -> some View {
+        Button {
+            window.send(.newArticlesTapped)
+        } label: {
+            Label("New articles", systemImage: "arrow.up")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .foregroundStyle(.white)
+                .background(Color.accentColor, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+        .padding(.top, 8)
+    }
+
+    // MARK: - Empty state
+
+    @ViewBuilder
+    private var emptyState: some View {
+        #if os(macOS)
+        emptyStateContent
+        #else
+        // Inside a scroll view so the empty state can be pulled to refresh.
+        ScrollView {
+            emptyStateContent
+                .containerRelativeFrame([.horizontal, .vertical])
+        }
+        .refreshable {
+            await refresh()
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var emptyStateContent: some View {
+        switch emptyCase {
+        case .noFeeds:
+            ContentUnavailableView(
+                "No Articles Yet",
+                systemImage: "doc.text",
+                description: Text("Add some RSS feeds to get started")
+            )
+        case .firstSync:
+            ContentUnavailableView(
+                "Fetching Articles",
+                systemImage: "arrow.triangle.2.circlepath",
+                description: Text("Your feeds are syncing for the first time.")
+            )
+        case .nothingFetched:
+            ContentUnavailableView(
+                "No Articles Yet",
+                systemImage: "doc.text",
+                description: Text(Self.nothingFetchedHint)
+            )
+        case .plain:
+            ContentUnavailableView("No Articles Yet", systemImage: "doc.text")
+        }
+    }
+
+    private static var nothingFetchedHint: String {
+        #if os(macOS)
+        String(localized: "Nothing has been fetched yet. Press ⌘R to refresh.")
+        #else
+        String(localized: "Nothing has been fetched yet. Pull down to refresh.")
+        #endif
+    }
+
+    #if os(iOS)
+    /// Returns when the sync this started, or one already running that it joined, has
+    /// finished, so the indicator stays up until articles have landed.
+    private func refresh() async {
+        await BackgroundSyncManager.shared.syncAndWait()
+    }
+    #endif
 }
 
 // MARK: - Sidebar Article Row View

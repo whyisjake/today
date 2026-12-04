@@ -851,4 +851,230 @@ final class ArticleWindowStateTests: XCTestCase {
         XCTAssertEqual(all.count, 3)
         XCTAssertTrue(all.allSatisfy { !$0.isRead && !$0.isFavorite })
     }
+
+    // MARK: - Sidebar: a rolling 7-day normal window
+
+    private let sidebarDays = 7
+
+    /// What the sidebar's wrapper does for a `.resolve` effect: the same resolver, with
+    /// the rolling cutoff as the normal window, selection `.all` and its own Alt setting.
+    private func resolveSidebar(_ state: inout State, altVisible: Bool = false, at date: Date? = nil) {
+        let date = date ?? now
+        let resolution = ArticleQuery.resolveWindow(
+            in: context,
+            selection: .all,
+            altVisible: altVisible,
+            windowStart: State.rollingWindowStart(daysBack: sidebarDays, now: date, calendar: utc),
+            now: date,
+            calendar: utc
+        )
+        _ = state.handle(.resolved(resolution, selection: .all, now: date))
+    }
+
+    /// The rows the sidebar's Today column is handed: the fetch, then the Swift-side cut.
+    private func sidebarRows(_ state: State, altVisible: Bool = false) throws -> [String] {
+        let descriptor = try XCTUnwrap(state.rollingListDescriptor(daysBack: sidebarDays, calendar: utc))
+        return state.rollingWindowArticles(
+            try context.fetch(descriptor), daysBack: sidebarDays, altVisible: altVisible, calendar: utc
+        ).map(\.guid)
+    }
+
+    func testSidebarNormalWindowStartsExactlySevenDaysBeforeNowNotAtMidnight() {
+        XCTAssertEqual(
+            State.rollingWindowStart(daysBack: 7, now: now, calendar: utc),
+            now.addingTimeInterval(-7 * day)
+        )
+    }
+
+    func testSidebarWithNewestArticleThreeDaysOldStaysInTodayWhereTheCompactListFallsBack() throws {
+        let news = addFeed("News")
+        addArticle("three-days", at: now.addingTimeInterval(-3 * day), feed: news)
+        addArticle("six-days", at: now.addingTimeInterval(-6 * day), feed: news)
+        addArticle("nine-days", at: now.addingTimeInterval(-9 * day), feed: news)
+        try context.save()
+
+        var sidebar = State(referenceDate: now)
+        resolveSidebar(&sidebar)
+        XCTAssertEqual(sidebar.mode, .today)
+        XCTAssertEqual(try sidebarRows(sidebar), ["three-days", "six-days"])
+
+        var compact = State(referenceDate: now)
+        resolve(&compact)
+        XCTAssertNotNil(compact.fallbackBounds, "the compact window is 00:00 yesterday, so it falls back")
+    }
+
+    func testSidebarWithNewestArticleTenDaysOldEntersLatestForThatDay() throws {
+        let news = addFeed("News")
+        let tenDays = now.addingTimeInterval(-10 * day)
+        addArticle("ten-days", at: tenDays, feed: news)
+        addArticle("ten-days-earlier", at: tenDays.addingTimeInterval(-hour), feed: news)
+        addArticle("twelve-days", at: now.addingTimeInterval(-12 * day), feed: news)
+        try context.save()
+
+        var state = State(referenceDate: now)
+        resolveSidebar(&state)
+
+        let bounds = try XCTUnwrap(bounds(state))
+        XCTAssertEqual(bounds.anchor, tenDays)
+        XCTAssertEqual(bounds.dayStart, utc.startOfDay(for: tenDays))
+        XCTAssertEqual(try sidebarRows(state), ["ten-days", "ten-days-earlier"])
+    }
+
+    func testSidebarWindowEdgeIsInclusiveAtExactlySevenDays() throws {
+        let news = addFeed("News")
+        addArticle("edge", at: now.addingTimeInterval(-7 * day), feed: news)
+        try context.save()
+
+        var state = State(referenceDate: now)
+        resolveSidebar(&state)
+        XCTAssertEqual(state.mode, .today)
+        XCTAssertEqual(try sidebarRows(state), ["edge"])
+
+        // One second on, the same article is outside the window. The resolver and the
+        // list agree, so the column is never Today with no rows.
+        resolveSidebar(&state, at: now.addingTimeInterval(1))
+        XCTAssertNotNil(state.fallbackBounds)
+        XCTAssertEqual(try sidebarRows(state), ["edge"])
+    }
+
+    func testSidebarTodayRowsAreCutAtTheReferenceDateNotTheClock() throws {
+        let news = addFeed("News")
+        // Inside the descriptor's one-day margin, outside the exact window.
+        addArticle("margin", at: now.addingTimeInterval(-7.5 * day), feed: news)
+        addArticle("inside", at: now.addingTimeInterval(-6.5 * day), feed: news)
+        try context.save()
+
+        var state = State(referenceDate: now)
+        resolveSidebar(&state)
+        XCTAssertEqual(state.mode, .today)
+        XCTAssertEqual(try sidebarRows(state), ["inside"])
+    }
+
+    func testSidebarHasNoListWhileResolvingOrEmpty() {
+        var state = State(referenceDate: now)
+        XCTAssertNil(state.rollingListDescriptor(daysBack: sidebarDays, calendar: utc))
+        resolveSidebar(&state)
+        XCTAssertEqual(state.mode, .empty)
+        XCTAssertNil(state.rollingListDescriptor(daysBack: sidebarDays, calendar: utc))
+    }
+
+    func testSidebarDescriptorsAreBounded() throws {
+        var today = State(referenceDate: now)
+        _ = today.handle(.resolved(.today, selection: .all, now: now))
+        let todayList = try XCTUnwrap(today.rollingListDescriptor(daysBack: sidebarDays, calendar: utc))
+        XCTAssertNotNil(todayList.predicate)
+        XCTAssertEqual(todayList.fetchLimit, ArticleQuery.defaultFetchLimit)
+
+        let latestList = try XCTUnwrap(latestState().rollingListDescriptor(daysBack: sidebarDays, calendar: utc))
+        XCTAssertNotNil(latestList.predicate)
+        XCTAssertEqual(latestList.fetchLimit, ArticleQuery.defaultFetchLimit)
+    }
+
+    func testSidebarFallbackJudgesVisibilityByItsAltSetting() throws {
+        let news = addFeed("News")
+        let alt = addFeed("Alt")
+        addArticle("alt-fresh", at: now.addingTimeInterval(-hour), feed: alt)
+        addArticle("news-old", at: now.addingTimeInterval(-10 * day), feed: news)
+        try context.save()
+
+        var hidden = State(referenceDate: now)
+        resolveSidebar(&hidden, altVisible: false)
+        XCTAssertNotNil(hidden.fallbackBounds, "a fresh Alt article is not visible, so it cannot hold Today")
+        XCTAssertEqual(try sidebarRows(hidden, altVisible: false), ["news-old"])
+
+        var shown = State(referenceDate: now)
+        resolveSidebar(&shown, altVisible: true)
+        XCTAssertEqual(shown.mode, .today)
+        XCTAssertEqual(try sidebarRows(shown, altVisible: true), ["alt-fresh"])
+    }
+
+    func testSidebarLatestHoldsStillDuringCatchUpThenMovesToTheRollingWindow() throws {
+        let news = addFeed("News")
+        let tenDays = now.addingTimeInterval(-10 * day)
+        addArticle("ten-days", at: tenDays, feed: news)
+        try context.save()
+
+        var state = State(referenceDate: now)
+        resolveSidebar(&state)
+        _ = state.handle(.syncStarted(now: now))
+
+        addArticle("fresh", at: now.addingTimeInterval(-hour), feed: news)
+        try context.save()
+        XCTAssertEqual(try sidebarRows(state), ["ten-days"], "the catch-up must not reorder the list")
+
+        let probe = try XCTUnwrap(state.probeDescriptor(selection: .all, altVisible: false))
+        XCTAssertEqual(try context.fetch(probe).map(\.guid), ["fresh"])
+        XCTAssertEqual(state.handle(.probeChanged(found: true)), .none)
+        XCTAssertTrue(state.showsNewArticlesControl)
+
+        XCTAssertEqual(state.handle(.syncEnded(now: now)), .resolve)
+        resolveSidebar(&state)
+        XCTAssertEqual(state.mode, .today)
+        XCTAssertEqual(try sidebarRows(state), ["fresh"])
+    }
+
+    func testSidebarDayRolloverMovesTodayToLatestInOneStep() throws {
+        let news = addFeed("News")
+        addArticle("six-and-a-half", at: now.addingTimeInterval(-6.5 * day), feed: news)
+        try context.save()
+
+        var state = State(referenceDate: now)
+        resolveSidebar(&state)
+        XCTAssertEqual(state.mode, .today)
+
+        let tomorrow = now.addingTimeInterval(day)
+        XCTAssertEqual(state.handle(.dayChanged(now: tomorrow)), .resolve)
+        XCTAssertEqual(state.mode, .today, "the old window stays up until the resolve lands")
+        resolveSidebar(&state, at: tomorrow)
+        XCTAssertNotNil(state.fallbackBounds)
+        XCTAssertEqual(state.referenceDate, tomorrow)
+        XCTAssertEqual(try sidebarRows(state), ["six-and-a-half"])
+    }
+
+    func testSidebarWindowSwitchesNeverWriteToTheStore() throws {
+        let news = addFeed("News")
+        addArticle("ten-days", at: now.addingTimeInterval(-10 * day), feed: news)
+        try context.save()
+
+        var state = State(referenceDate: now)
+        resolveSidebar(&state)
+        addArticle("fresh", at: now.addingTimeInterval(-hour), feed: news)
+        try context.save()
+        _ = state.handle(.probeChanged(found: true))
+        _ = state.handle(.newArticlesTapped)
+        resolveSidebar(&state)
+        _ = try sidebarRows(state)
+
+        XCTAssertFalse(context.hasChanges)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<Article>()).allSatisfy { !$0.isRead })
+    }
+
+    // MARK: - Sidebar: empty state and launch auto-select
+
+    func testEmptyCaseNamesNoFeedsFirstSyncAndNothingFetched() {
+        typealias Case = ArticleListEmptyCase
+        XCTAssertEqual(Case.resolve(hasFeeds: false, isSyncing: false, storeHasArticles: false), .noFeeds)
+        XCTAssertEqual(Case.resolve(hasFeeds: false, isSyncing: true, storeHasArticles: false), .noFeeds)
+        XCTAssertEqual(Case.resolve(hasFeeds: true, isSyncing: true, storeHasArticles: false), .firstSync)
+        XCTAssertEqual(Case.resolve(hasFeeds: true, isSyncing: false, storeHasArticles: false), .nothingFetched)
+        // Articles exist but none is visible (all Alt, say): a sync is not a first sync.
+        XCTAssertEqual(Case.resolve(hasFeeds: true, isSyncing: true, storeHasArticles: true), .nothingFetched)
+    }
+
+    func testLaunchAutoSelectWaitsForTheFirstResolvedWindowAndItsRows() {
+        typealias Launch = SidebarLaunchAutoSelect
+        XCTAssertEqual(Launch.decide(mode: .resolving, hasRows: false, hasSelection: false), .wait)
+        XCTAssertEqual(Launch.decide(mode: .today, hasRows: false, hasSelection: false), .wait)
+        XCTAssertEqual(Launch.decide(mode: .today, hasRows: true, hasSelection: false), .selectFirst)
+        XCTAssertEqual(Launch.decide(mode: latestState().mode, hasRows: true, hasSelection: false), .selectFirst)
+    }
+
+    func testLaunchAutoSelectClosesOnEmptyOrAnExistingSelectionSoALaterWindowCannotSelect() {
+        typealias Launch = SidebarLaunchAutoSelect
+        // Opening on an empty store: the articles that arrive later are a window change.
+        XCTAssertEqual(Launch.decide(mode: .empty, hasRows: false, hasSelection: false), .close)
+        // The reader got there first.
+        XCTAssertEqual(Launch.decide(mode: .today, hasRows: true, hasSelection: true), .close)
+        XCTAssertEqual(Launch.decide(mode: .resolving, hasRows: false, hasSelection: true), .close)
+    }
 }

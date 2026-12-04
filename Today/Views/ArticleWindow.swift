@@ -50,10 +50,28 @@ struct ArticleWindow<Content: View>: View {
         onProbeChange: @escaping (Bool) -> Void,
         @ViewBuilder content: @escaping ([Article]) -> Content
     ) {
-        _articles = Query(
-            state.listDescriptor(selection: selection, daysToLoad: daysToLoad)
-                ?? Self.emptyListDescriptor(at: state.referenceDate)
+        self.init(
+            list: state.listDescriptor(selection: selection, daysToLoad: daysToLoad),
+            state: state,
+            selection: selection,
+            altVisible: altVisible,
+            onProbeChange: onProbeChange,
+            content: content
         )
+    }
+
+    /// For a surface that builds its own list fetch, as the sidebar does for its rolling
+    /// window. `list` is `nil` when the state has no list to show. The probe still comes
+    /// from the state.
+    init(
+        list: FetchDescriptor<Article>?,
+        state: ArticleWindowState,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        onProbeChange: @escaping (Bool) -> Void,
+        @ViewBuilder content: @escaping ([Article]) -> Content
+    ) {
+        _articles = Query(list ?? Self.emptyListDescriptor(at: state.referenceDate))
         _probe = Query(
             state.probeDescriptor(selection: selection, altVisible: altVisible)
                 ?? Self.emptyProbeDescriptor(at: state.referenceDate)
