@@ -365,8 +365,38 @@ struct FeedListView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            feedHealthLine(for: feed)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Shown only for a feed whose last sync failed: the error, and when it is tried next
+    /// once `FeedBackoff` has slowed it down.
+    @ViewBuilder
+    private func feedHealthLine(for feed: Feed) -> some View {
+        if let error = feed.lastSyncError, (feed.consecutiveSyncFailureCount ?? 0) > 0 {
+            Group {
+                if let next = FeedBackoff.nextAttempt(
+                    failures: feed.consecutiveSyncFailureCount,
+                    lastAttempt: feed.lastFailedSyncAttempt
+                ) {
+                    Text("Not responding (\(error)). Next try \(next, style: .relative).")
+                } else {
+                    Text("Last sync failed (\(error)).")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.orange)
+            .accessibilityLabel(Text("Sync problem: \(error)"))
+        }
+    }
+
+    /// Clears a failing feed's back-off and syncs, so it is fetched now.
+    private func retryFeed(_ feed: Feed) {
+        feed.consecutiveSyncFailureCount = 0
+        feed.lastFailedSyncAttempt = nil
+        try? modelContext.save()
+        syncManager.triggerManualSync()
     }
 
     @ViewBuilder
@@ -375,6 +405,14 @@ struct FeedListView: View {
             editingFeedID = feed.id
         } label: {
             Label("Edit Feed", systemImage: "pencil")
+        }
+
+        if (feed.consecutiveSyncFailureCount ?? 0) > 0 {
+            Button {
+                retryFeed(feed)
+            } label: {
+                Label("Retry Now", systemImage: "arrow.clockwise")
+            }
         }
 
         Button(role: .destructive) {
