@@ -100,16 +100,7 @@ struct TodayApp: App {
             seedLargeStoreForTesting()
         }
 
-        // Force a sync on this launch without deleting anything.
-        //
-        // needsSync() gates on a 2-hour window, and the sync date cannot be cleared from
-        // outside the app: the live CFPreferences value shadows the on-disk plist, so
-        // `defaults write` from the host is silently ignored. Clearing it from in here is
-        // the only reliable way to measure the sync path repeatedly.
-        if ProcessInfo.processInfo.arguments.contains("-ForceSyncOnLaunch") {
-            UserDefaults.standard.removeObject(forKey: "com.today.lastGlobalSyncDate")
-            print("🔁 [Debug] Cleared sync date — this launch will sync")
-        }
+        // -ForceSyncOnLaunch, -SyncMode and -SyncDeadline are read in launchSyncPolicy().
         #endif
     }
 
@@ -284,15 +275,48 @@ struct TodayApp: App {
         #endif
     }
 
+    /// Launch sync. No longer gated on a single global "synced in the last two hours" date:
+    /// an automatic pass asks `SyncPlanner` which feeds are due, so a launch after a recent
+    /// background refresh fetches nothing, and a launch after a long absence fetches only
+    /// the stale feeds, oldest first.
     @MainActor
     private func checkAndSyncIfNeeded() {
-        guard FeedManager.needsSync() else { return }
+        let policy = Self.launchSyncPolicy()
 
         // Delay sync to let first frame and @Query fetches complete before network work begins
         Task.detached(priority: .utility) {
             try? await Task.sleep(for: .milliseconds(1500))
-            await BackgroundSyncManager.shared.triggerManualSync()
+            await BackgroundSyncManager.shared.triggerManualSync(policy: policy)
         }
+    }
+
+    /// The launch pass's policy, with DEBUG overrides for measuring sync repeatedly.
+    ///
+    /// - `-ForceSyncOnLaunch`: fetch every feed, as pull to refresh does.
+    /// - `-SyncMode automatic|background-refresh|user-initiated`: run that policy in the
+    ///   foreground, e.g. to watch budgeted passes walk a large library.
+    /// - `-SyncDeadline <seconds>`: override the policy's deadline.
+    ///
+    /// These replace clearing the sync date from outside the app, which cannot work: the
+    /// live CFPreferences value shadows the on-disk plist, so `defaults write` is ignored.
+    static func launchSyncPolicy() -> SyncPolicy {
+        var policy = SyncPolicy.automatic
+        #if DEBUG
+        let defaults = UserDefaults.standard
+        if ProcessInfo.processInfo.arguments.contains("-ForceSyncOnLaunch") {
+            policy = .userInitiated
+        }
+        switch defaults.string(forKey: "SyncMode") {
+        case "user-initiated": policy = .userInitiated
+        case "background-refresh": policy = .backgroundRefresh
+        case "automatic": policy = .automatic
+        default: break
+        }
+        let deadline = defaults.double(forKey: "SyncDeadline")
+        if deadline > 0 { policy.deadline = deadline }
+        if policy != .automatic { print("🔁 [Debug] Launch sync policy: \(policy.name), deadline \(policy.deadline.map { "\($0)s" } ?? "none")") }
+        #endif
+        return policy
     }
     
     @MainActor

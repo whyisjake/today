@@ -148,7 +148,9 @@ DEBUG launch arguments (see `TodayApp.init`):
 | Flag | Effect |
 |---|---|
 | `-SeedLargeStore` | Generate a large store; `-SeedFeedCount`, `-SeedArticlesPerFeed` |
-| `-ForceSyncOnLaunch` | Clear the sync date so this launch syncs |
+| `-ForceSyncOnLaunch` | Launch pass fetches every feed (`SyncPolicy.userInitiated`) instead of only due ones |
+| `-SyncMode <name>` | Run the launch pass as `automatic`, `background-refresh` or `user-initiated` |
+| `-SyncDeadline <s>` | Override the launch pass's deadline, e.g. to watch budgeted passes walk a large store |
 | `-ResetArticlesOnLaunch` | Delete all articles and reset sync state |
 
 ```bash
@@ -161,6 +163,10 @@ xcrun simctl spawn <device> log stream --style compact --level debug \
 **UserDefaults cannot be changed from outside the app.** The live CFPreferences value shadows
 the on-disk plist, so `defaults write` from the host is silently ignored. That is why
 `-ForceSyncOnLaunch` exists rather than backdating the key externally.
+
+**Sync is per feed, not global.** `SyncPlanner` picks feeds whose `lastSyncAttempt` is older
+than the policy's freshness interval (30 min for automatic passes), with backoff for failing
+feeds, oldest first. `lastGlobalSyncDate` / `FeedManager.needsSync()` no longer gate launch.
 
 Baselines and method: `docs/performance-baseline.md`.
 

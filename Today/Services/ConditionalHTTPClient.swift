@@ -84,6 +84,15 @@ enum ConditionalHTTPClient {
         return URLSession(configuration: config)
     }()
 
+    /// Session for `BGAppRefreshTask` passes. iOS grants roughly 30 seconds, so a feed that
+    /// has not answered in 8 is abandoned rather than allowed to consume half the budget.
+    static let backgroundRefreshSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        return URLSession(configuration: config)
+    }()
+
     /// Perform a conditional GET request
     /// - Parameters:
     ///   - url: The URL to fetch

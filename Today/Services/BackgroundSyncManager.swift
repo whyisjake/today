@@ -57,11 +57,12 @@ class BackgroundSyncManager: ObservableObject {
         }
     }
 
-    /// Schedule the next background sync
-    nonisolated func scheduleBackgroundSync() {
+    /// Schedule the next background sync. Submitting again replaces the pending request.
+    /// - Parameter delay: earliest start. iOS treats it as a floor, not a promise, and will
+    ///   not honour anything under about 15 minutes.
+    nonisolated func scheduleBackgroundSync(after delay: TimeInterval = 60 * 60) {
         let request = BGAppRefreshTaskRequest(identifier: syncTaskIdentifier)
-        // Schedule for 1 hour from now (minimum is 15 minutes for BGAppRefreshTask)
-        let scheduledDate = Date(timeIntervalSinceNow: 60 * 60)
+        let scheduledDate = Date(timeIntervalSinceNow: max(delay, 15 * 60))
         request.earliestBeginDate = scheduledDate
 
         do {
@@ -79,10 +80,10 @@ class BackgroundSyncManager: ObservableObject {
     private func handleBackgroundSync(task: BGAppRefreshTask) async {
         print("🔔 Background sync task triggered by iOS")
 
-        // Schedule the next sync
+        // Schedule the next one up front, so a crash or kill mid-pass cannot end the chain.
         scheduleBackgroundSync()
 
-        let syncTask = Task { await performBackgroundSync() }
+        let syncTask = Task { await performBackgroundSync(policy: .backgroundRefresh) }
 
         // Explicitly @Sendable: iOS calls this off the main thread, and a closure inferred
         // as main-actor isolated (the module default) would trap on the isolation check.
@@ -92,6 +93,14 @@ class BackgroundSyncManager: ObservableObject {
         }
 
         let result = await syncTask.value
+
+        // A large library cannot be covered in one ~30s grant. When due feeds were left over,
+        // ask to come back at the 15-minute floor rather than in an hour, so consecutive
+        // passes walk the library oldest-first.
+        if case .ran(let outcome) = result, outcome.remaining > 0 {
+            scheduleBackgroundSync(after: 15 * 60)
+        }
+
         let success = Self.reportsSuccess(result)
         task.setTaskCompleted(success: success)
         print(success ? "✅ Background sync task completed" : "⚠️ Background sync task did not finish: \(result)")
@@ -117,7 +126,7 @@ class BackgroundSyncManager: ObservableObject {
         stopBackgroundSync()
 
         syncTimer = Timer.scheduledTimer(withTimeInterval: syncInterval, repeats: true) { [weak self] _ in
-            self?.triggerManualSync()
+            self?.triggerManualSync(policy: .automatic)
         }
         print("⏰ macOS background sync timer started (interval: \(Int(syncInterval / 60)) minutes)")
     }
@@ -134,7 +143,7 @@ class BackgroundSyncManager: ObservableObject {
     /// Parsing and insertion run entirely off the main thread via BackgroundFeedSync
     @MainActor
     @discardableResult
-    func performBackgroundSync() async -> SyncPassResult {
+    func performBackgroundSync(policy: SyncPolicy = .userInitiated) async -> SyncPassResult {
         // Check the container *before* taking the in-progress flag. The old order took the
         // flag, then returned on a nil container without clearing it — wedging every later
         // sync, manual ones included, until the app was killed. A background launch hit this
@@ -148,7 +157,7 @@ class BackgroundSyncManager: ObservableObject {
         defer { isSyncInProgress = false }
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
-        let outcome = await BackgroundFeedSync.syncAllFeeds(container: container)
+        let outcome = await BackgroundFeedSync.syncAllFeeds(container: container, policy: policy)
 
         // The OPML managers stay main-actor because they own @Published state and
         // mainContext, but their expensive stages no longer run there: fetch, XML parse,
@@ -156,8 +165,10 @@ class BackgroundSyncManager: ObservableObject {
         // newly-discovered feed still hops to the main actor.
         //
         // Skipped when the pass was cancelled: it is network work that cannot finish inside
-        // an expired BGTask, and the next full pass picks it up.
-        if !outcome.cancelled && !Task.isCancelled {
+        // an expired BGTask, and the next full pass picks it up. Automatic passes also skip
+        // it when no feed was due, so a launch with fresh content does no network at all.
+        let opmlDue = policy == .userInitiated || outcome.attempted > 0
+        if policy.runsOPML && opmlDue && !outcome.cancelled && !Task.isCancelled {
             await Perf.measureAsync(.syncOPML) {
                 await syncOPMLSubscriptions(container: container)
             }
@@ -175,11 +186,14 @@ class BackgroundSyncManager: ObservableObject {
         await opmlManager.syncAllSubscriptions()
     }
 
-    /// Manually trigger a sync (useful for testing and launch sync)
+    /// Start a sync without waiting for it.
     /// Note: This is safe to call multiple times - isSyncInProgress guard in performBackgroundSync prevents overlaps
-    func triggerManualSync() {
+    /// - Parameter policy: `.userInitiated` (the default) fetches every feed — pull to
+    ///   refresh and the Sync buttons. Launch, foreground and the Mac timer pass `.automatic`,
+    ///   which fetches only feeds not refreshed in the last 30 minutes.
+    func triggerManualSync(policy: SyncPolicy = .userInitiated) {
         Task {
-            await self.performBackgroundSync()
+            await self.performBackgroundSync(policy: policy)
         }
     }
 }

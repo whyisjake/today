@@ -34,6 +34,9 @@ struct FeedFetchRequest: Sendable {
 struct FeedFailure: Sendable, Error {
     let id: PersistentIdentifier
     let message: String
+    /// The request timed out. Background passes use short timeouts and do not count these
+    /// against the feed's health (see `SyncPolicy.timeoutsCountAsFailures`).
+    var isTimeout = false
 }
 
 /// Everything the fetch phase learned. Failures are carried rather than dropped so the sync
@@ -60,6 +63,9 @@ struct SyncOutcome: Sendable, Equatable {
     var failed = 0
     /// The pass was cancelled (BGTask expiry) before it finished.
     var cancelled = false
+    /// Due feeds the pass never got to (deadline or cancellation). Lets the background
+    /// handler come back sooner when it could not finish.
+    var remaining = 0
 }
 
 /// Service for background feed syncing
@@ -70,10 +76,20 @@ enum BackgroundFeedSync {
     /// - Parsing and insertion both happen on background threads via a background ModelContext
     /// - Parameter session: injected by tests; production uses the timeout-configured default.
     @discardableResult
+    /// - Parameters:
+    ///   - policy: which feeds are due and how the pass behaves. Defaults to fetching
+    ///     everything, which is what tests and explicit user syncs want.
+    ///   - session: injected by tests; otherwise chosen from the policy.
+    ///   - now: injected by tests to control staleness.
     @concurrent nonisolated static func syncAllFeeds(
         container: ModelContainer,
-        session: URLSession = ConditionalHTTPClient.defaultSession
+        policy: SyncPolicy = .userInitiated,
+        session: URLSession? = nil,
+        now: Date = Date()
     ) async -> SyncOutcome {
+        let session = session ?? (policy.usesShortTimeouts
+            ? ConditionalHTTPClient.backgroundRefreshSession
+            : ConditionalHTTPClient.defaultSession)
         #if DEBUG
         // Guards the @concurrent annotations above. This module builds with
         // SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor and SWIFT_APPROACHABLE_CONCURRENCY = YES,
@@ -96,21 +112,30 @@ enum BackgroundFeedSync {
                 predicate: #Predicate<Feed> { $0.isActive }
             )
             let feeds = try context.fetch(descriptor)
-            let totalFeeds = feeds.count
 
+            // Extract only Sendable values before leaving this context's scope, then plan.
+            let snapshots = feeds.map {
+                FeedSyncSnapshot(
+                    request: FeedFetchRequest(
+                        id: $0.persistentModelID,
+                        url: $0.url,
+                        lastModified: $0.httpLastModified,
+                        etag: $0.httpEtag
+                    ),
+                    // Stores from before lastSyncAttempt existed fall back to the last
+                    // success, so an upgrade does not make every feed due at once.
+                    lastAttempt: $0.lastSyncAttempt ?? $0.lastFetched,
+                    consecutiveFailures: $0.consecutiveSyncFailureCount ?? 0
+                )
+            }
+            let planned = SyncPlanner.select(snapshots, policy: policy, now: now)
+            let requests = planned.map(\.request)
+            let totalFeeds = requests.count
             outcome.attempted = totalFeeds
+            Perf.event(.syncTotal, "\(policy.name): \(totalFeeds) of \(feeds.count) feeds due")
+
             guard totalFeeds > 0 else {
                 return outcome
-            }
-
-            // Extract only Sendable values before leaving this context's scope
-            let requests = feeds.map {
-                FeedFetchRequest(
-                    id: $0.persistentModelID,
-                    url: $0.url,
-                    lastModified: $0.httpLastModified,
-                    etag: $0.httpEtag
-                )
             }
 
             // Fetch and commit as a stream. Each result is applied the moment its fetch
@@ -151,7 +176,10 @@ enum BackgroundFeedSync {
             // begin/end rather than measureAsync: `Perf` is main-actor under this module's
             // default isolation, so its async wrapper would run the final flush on main.
             let streamInterval = Perf.begin(.syncFetchParse, "\(totalFeeds) feeds")
-            await forEachFetchResult(requests: requests, session: session) { result in
+            var handled = 0
+            let deadline = policy.deadline.map { syncStartTime.addingTimeInterval($0) }
+            await forEachFetchResult(requests: requests, session: session, deadline: deadline) { result in
+                handled += 1
                 switch result {
                 case .success(let data):
                     anyResponded = true
@@ -168,21 +196,23 @@ enum BackgroundFeedSync {
                     }
                 case .failure(let failure):
                     outcome.failed += 1
-                    if applyFeedFailure(failure, in: writer) { pendingFailures += 1 }
+                    let counts = !failure.isTimeout || policy.timeoutsCountAsFailures
+                    if applyFeedFailure(failure, in: writer, countsAgainstHealth: counts) { pendingFailures += 1 }
                     if pendingCommitted + pendingFailures >= Self.coalescedSaveBatch { flush() }
                 }
             }
             flush()
             Perf.end(streamInterval)
             outcome.cancelled = Task.isCancelled
+            outcome.remaining = totalFeeds - handled
 
             Perf.log("📡 [Sync] \(modifiedCount) fetched, \(notModifiedCount) not modified (304), \(outcome.failed) failed, \(outcome.committed) saved")
 
             // Only claim a successful sync if at least one feed actually responded.
             //
-            // needsSync() gates on this timestamp with a 2-hour window, so writing it after a
-            // total failure meant the app refused to retry for two hours precisely when it
-            // most needed to — offline at launch, or a DNS blip, and the feeds stay stale.
+            // This timestamp no longer gates launch (SyncPlanner does, per feed); it remains
+            // for FeedManager.getLastSyncDate() and the legacy needsSync(). Historically,
+            // writing it after a total failure made the app refuse to retry for two hours.
             //
             // A cancelled pass is never recorded either, even if some feeds were saved: the
             // rest were never fetched, and advancing the date would stop the next launch from
@@ -247,6 +277,7 @@ enum BackgroundFeedSync {
     @concurrent nonisolated static func forEachFetchResult(
         requests: [FeedFetchRequest],
         session: URLSession = ConditionalHTTPClient.defaultSession,
+        deadline: Date? = nil,
         _ handle: (Result<ParsedFeedData, FeedFailure>) -> Void
     ) async {
         #if DEBUG
@@ -270,7 +301,11 @@ enum BackgroundFeedSync {
 
                 // On cancellation stop scheduling new work, but keep draining what is already
                 // in flight — feeds that already succeeded should not be thrown away.
+                //
+                // Past the deadline, likewise: let in-flight requests land and be saved, start
+                // nothing new. The planner hands the rest to the next pass, oldest first.
                 guard !Task.isCancelled, next < requests.count else { continue }
+                if let deadline, Date() >= deadline { continue }
 
                 let request = requests[next]
                 group.addTask { await fetchOne(request, session: session) }
@@ -313,6 +348,9 @@ enum BackgroundFeedSync {
             // URLError.cancelled rather than CancellationError. Every BGTask expiry used to
             // charge a failure to each feed still in flight.
             return nil
+        } catch let error as URLError where error.code == .timedOut {
+            if Task.isCancelled { return nil }
+            return .failure(FeedFailure(id: request.id, message: error.localizedDescription, isTimeout: true))
         } catch {
             // Any other error raised after cancellation is a side effect of it, not the feed.
             if Task.isCancelled { return nil }
@@ -564,6 +602,7 @@ enum BackgroundFeedSync {
         // A response is a success even when unchanged, so clear any recorded failure.
         feed.lastSyncError = nil
         feed.consecutiveSyncFailureCount = 0
+        feed.lastSyncAttempt = Date()
 
         // If feed wasn't modified, just update lastFetched and move on
         if !feedData.wasModified {
@@ -632,12 +671,21 @@ enum BackgroundFeedSync {
     ///
     /// - Returns: false if the feed no longer exists.
     @discardableResult
-    nonisolated static func applyFeedFailure(_ failure: FeedFailure, in context: ModelContext) -> Bool {
+    ///
+    /// - Parameter countsAgainstHealth: false records the attempt only, so the planner still
+    ///   moves on to other feeds, without growing the failure count or error.
+    nonisolated static func applyFeedFailure(
+        _ failure: FeedFailure,
+        in context: ModelContext,
+        countsAgainstHealth: Bool = true
+    ) -> Bool {
         let feedID = failure.id
         let matches = (try? context.fetch(FetchDescriptor<Feed>(
             predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
         ))) ?? []
         guard let feed = matches.first else { return false }
+        feed.lastSyncAttempt = Date()
+        guard countsAgainstHealth else { return true }
         feed.lastSyncError = failure.message
         feed.consecutiveSyncFailureCount = (feed.consecutiveSyncFailureCount ?? 0) + 1
         return true

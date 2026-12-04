@@ -364,6 +364,14 @@ Each unit ships on its own. U2 is pure bug-fixing and can go out immediately; U3
 
 ### U4. Staleness-driven planning, time budget, and failure backoff
 
+> **Status (2026-12-04): implemented, not yet built or run on device.** Policies are `SyncPolicy.userInitiated` (everything; pull to refresh, Sync buttons, Mac menu, and the `syncAllFeeds` default so existing tests keep full-sync semantics), `.automatic` (launch, Mac timer; 30-minute freshness, backoff) and `.backgroundRefresh` (20 s deadline, 8 s request timeout via a dedicated session, timeouts not counted against health, no OPML). Decisions taken during implementation:
+> - Backoff is 15 min doubling per consecutive failure, capped at 24 h, and never shorter than the freshness interval.
+> - The planner falls back to `lastFetched` when `lastSyncAttempt` is nil, so upgrading does **not** make every feed due at once (the plan above expected it would).
+> - Automatic passes skip OPML when no feed was due, so a launch with fresh content makes no requests at all.
+> - The background handler reschedules at the 15-minute floor when `outcome.remaining > 0`, otherwise an hour.
+> - Per-request timeouts come from a second `URLSession` rather than a parameter threaded through every fetch function.
+> - Not verified: lightweight migration of the new optional `Feed.lastSyncAttempt` against a real pre-existing store. It follows the same pattern as `lastSyncError`, but needs the on-device check `CLAUDE.md` asks for.
+
 **Goal:** Replace "sync everything if the global date is old" with "sync what is due, oldest attempt first, within this run's budget". This is what lets a 20-second background grant make durable progress through 300 feeds, and what lets launch do nothing when nothing is due.
 
 **Requirements:** R2, R5, R6

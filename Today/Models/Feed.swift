@@ -29,6 +29,11 @@ final class Feed {
     // Optional so existing stores migrate without a default.
     var lastSyncError: String?
     var consecutiveSyncFailureCount: Int?
+    /// Last time sync tried this feed, whether or not it worked. Drives `SyncPlanner`: each
+    /// feed is refreshed on its own clock, and a failing feed is retried with backoff.
+    /// Optional for the same migration reason; nil means "never attempted" (the planner falls
+    /// back to `lastFetched`).
+    var lastSyncAttempt: Date?
 
     // OPML subscription tracking — if set, this feed is managed by an OPML subscription
     var opmlSubscriptionURL: String?
