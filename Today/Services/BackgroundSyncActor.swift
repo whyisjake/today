@@ -159,7 +159,18 @@ nonisolated enum BackgroundFeedSync {
             let descriptor = FetchDescriptor<Feed>(
                 predicate: #Predicate<Feed> { $0.isActive }
             )
-            let feeds = try context.fetch(descriptor)
+            let activeFeeds = try context.fetch(descriptor)
+            // Feeds that keep failing are tried less often (FeedBackoff).
+            let feeds = activeFeeds.filter {
+                FeedBackoff.shouldFetch(
+                    failures: $0.consecutiveSyncFailureCount,
+                    lastAttempt: $0.lastFailedSyncAttempt,
+                    now: syncStartTime
+                )
+            }
+            if feeds.count < activeFeeds.count {
+                Perf.log("⏸️ [Sync] Skipping \(activeFeeds.count - feeds.count) failing feed(s) until their next retry")
+            }
             let totalFeeds = feeds.count
 
             guard totalFeeds > 0 else {
@@ -585,6 +596,7 @@ nonisolated enum BackgroundFeedSync {
             // A response is a success even when unchanged, so clear any recorded failure.
             feed.lastSyncError = nil
             feed.consecutiveSyncFailureCount = 0
+            feed.lastFailedSyncAttempt = nil
 
             // If feed wasn't modified, just update lastFetched and move on. Not saved here:
             // nothing a list shows has changed, so it waits for the next flush.
@@ -704,6 +716,7 @@ nonisolated enum BackgroundFeedSync {
 
             feed.lastSyncError = failure.message
             feed.consecutiveSyncFailureCount = (feed.consecutiveSyncFailureCount ?? 0) + 1
+            feed.lastFailedSyncAttempt = Date()
         }
     }
 

@@ -16,6 +16,9 @@ class MockURLProtocol: URLProtocol {
     /// fetch sends.
     nonisolated(unsafe) static var userAgents: [URL: String] = [:]
 
+    /// Every URL requested since the last `resetCounters()`.
+    nonisolated(unsafe) static var requestedURLs: Set<URL> = []
+
     struct MockResponse {
         let statusCode: Int
         let headers: [String: String]
@@ -45,6 +48,7 @@ class MockURLProtocol: URLProtocol {
         counterLock.lock()
         inFlight = 0
         maxInFlight = 0
+        requestedURLs.removeAll()
         counterLock.unlock()
     }
 
@@ -74,6 +78,7 @@ class MockURLProtocol: URLProtocol {
         if let url = request.url {
             MockURLProtocol.counterLock.lock()
             MockURLProtocol.userAgents[url] = request.value(forHTTPHeaderField: "User-Agent")
+            MockURLProtocol.requestedURLs.insert(url)
             MockURLProtocol.counterLock.unlock()
         }
 
