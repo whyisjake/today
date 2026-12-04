@@ -191,12 +191,12 @@ nonisolated enum BackgroundFeedSync {
 
             // PHASE 2: Insert articles using a background ModelContext
             await Perf.measureAsync(.syncInsert) {
-                await insertArticlesInChunks(parsedResults: parsedResults.parsed, container: container)
+                await insertArticlesInChunks(
+                    parsedResults: parsedResults.parsed,
+                    failures: parsedResults.failures,
+                    container: container
+                )
             }
-
-            // Record per-feed health so a persistently broken feed is diagnosable rather than
-            // just missing from the results.
-            await recordFeedHealth(results: parsedResults, container: container)
 
             // Only claim a successful sync if at least one feed actually responded.
             //
@@ -219,6 +219,15 @@ nonisolated enum BackgroundFeedSync {
 
     /// Maximum feed requests in flight at once.
     static let maxConcurrentRequests = 5
+
+    /// How many article-bearing feeds are inserted before their changes are saved.
+    ///
+    /// Each save refreshes every `@Query` on the main context, so saving per feed made a
+    /// catch-up refresh the list once per feed: the baseline counted 11 saves for 10
+    /// article-bearing feeds. One save for the whole sync is the other extreme and was
+    /// rejected earlier, because it is a single large invalidation and a failure part-way
+    /// loses every feed's work. Five keeps a flush well short of a whole sync.
+    static let articleFeedsPerSave = 5
 
     /// Fetch and parse every feed off the main thread, keeping a fixed number in flight.
     ///
@@ -497,18 +506,39 @@ nonisolated enum BackgroundFeedSync {
     /// Insert articles using a background ModelContext — does not touch the main actor
     /// Not private: SyncOutcomeTests drives this directly to exercise the deleted-feed path,
     /// which cannot be produced through the normal sync entry point.
-    @concurrent nonisolated static func insertArticlesInChunks(parsedResults: [ParsedFeedData], container: ModelContainer) async {
+    ///
+    /// Saves are batched. Article-bearing feeds are flushed every `articleFeedsPerSave`
+    /// feeds. Feeds that produced no new article (a 304, or a body with nothing new) do not
+    /// count towards a batch and ride along with the next flush. Whatever is left, plus feed
+    /// health for `failures`, goes in one final save, which also runs on cancellation.
+    ///
+    /// - Parameters:
+    ///   - failures: feeds whose fetch failed. Recorded here rather than in a pass of their
+    ///     own so feed health does not cost a save.
+    ///   - afterEachFeed: called with the number of feeds processed so far. Tests use it to
+    ///     cancel at an exact point.
+    @discardableResult @concurrent nonisolated static func insertArticlesInChunks(
+        parsedResults: [ParsedFeedData],
+        failures: [FeedFailure] = [],
+        container: ModelContainer,
+        afterEachFeed: (@Sendable (Int) -> Void)? = nil
+    ) async -> InsertionSummary {
         #if DEBUG
         assert(!Thread.isMainThread, "insertArticlesInChunks must not run on the main thread")
         #endif
         // Background context: all writes stay off the main thread.
         // SwiftData notifies @Query observers automatically on save.
         let context = ModelContext(container)
+        var summary = InsertionSummary()
+        // Article-bearing feeds inserted since the last save.
+        var unsavedArticleFeeds = 0
 
-        for feedData in parsedResults {
+        for (index, feedData) in parsedResults.enumerated() {
+            defer { afterEachFeed?(index + 1) }
+
             // Stop between feeds rather than mid-feed, so no feed is left half-updated.
             if Task.isCancelled {
-                Perf.log("↩️ [Sync] Insertion cancelled; earlier feeds already saved")
+                Perf.log("↩️ [Sync] Insertion cancelled; saving the feeds already processed")
                 break
             }
 
@@ -538,10 +568,10 @@ nonisolated enum BackgroundFeedSync {
             feed.lastSyncError = nil
             feed.consecutiveSyncFailureCount = 0
 
-            // If feed wasn't modified, just update lastFetched and move on
+            // If feed wasn't modified, just update lastFetched and move on. Not saved here:
+            // nothing a list shows has changed, so it waits for the next flush.
             if !feedData.wasModified {
                 feed.lastFetched = Date()
-                Self.save(context, label: "304 for \(feed.url)")
                 continue
             }
 
@@ -600,11 +630,39 @@ nonisolated enum BackgroundFeedSync {
 
             feed.lastFetched = Date()
 
-            // Save per feed rather than once at the end. A single terminal save produced one
-            // large @Query invalidation — the visible mid-sync stall — and meant a failure
-            // part-way through discarded every feed's work.
-            Self.save(context, label: feed.url)
+            summary.insertedArticleCount += newArticles.count
+            guard !newArticles.isEmpty else { continue }
+
+            // Flush every few article-bearing feeds: not per feed, which refreshed the list
+            // once per feed, and not once at the end, which is one large @Query invalidation
+            // and loses every feed's work if it fails. A failed flush is logged and the loop
+            // carries on, so its changes stay pending and go out with the next one.
+            unsavedArticleFeeds += 1
+            if unsavedArticleFeeds >= Self.articleFeedsPerSave {
+                Self.save(context, label: "batch ending at \(feed.url)")
+                summary.saveCount += 1
+                unsavedArticleFeeds = 0
+            }
         }
+
+        // Feed health joins the final flush. Recorded on cancellation too: the failures
+        // happened whether or not the insertion ran to the end.
+        recordFeedHealth(failures: failures, in: context)
+
+        // The final flush: the last partial batch, every feed that had nothing new, and feed
+        // health. Reached on cancellation as well, so the feeds processed before it are kept.
+        if context.hasChanges {
+            Self.save(context, label: "final flush")
+            summary.saveCount += 1
+        }
+        return summary
+    }
+
+    /// What one insertion pass did. Returned so the save cadence can be tested: each save
+    /// is one refresh of every `@Query` on the main context.
+    nonisolated struct InsertionSummary: Sendable, Equatable {
+        var saveCount = 0
+        var insertedArticleCount = 0
     }
 
     /// Save, logging rather than throwing: one feed's save failure must not abort the rest.
@@ -616,15 +674,10 @@ nonisolated enum BackgroundFeedSync {
         }
     }
 
-    /// Record per-feed sync health: clear it on success, accumulate it on failure.
-    @concurrent nonisolated private static func recordFeedHealth(
-        results: FetchPhaseResults,
-        container: ModelContainer
-    ) async {
-        guard !results.failures.isEmpty else { return }
-        let context = ModelContext(container)
-
-        for failure in results.failures {
+    /// Record per-feed sync health for the feeds that failed. Success is cleared where the
+    /// feed's results are applied. Does not save: the caller's final flush does.
+    private static func recordFeedHealth(failures: [FeedFailure], in context: ModelContext) {
+        for failure in failures {
             let feedID = failure.id
             let matches = (try? context.fetch(FetchDescriptor<Feed>(
                 predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
@@ -634,8 +687,6 @@ nonisolated enum BackgroundFeedSync {
             feed.lastSyncError = failure.message
             feed.consecutiveSyncFailureCount = (feed.consecutiveSyncFailureCount ?? 0) + 1
         }
-
-        save(context, label: "feed health")
     }
 
     nonisolated enum SyncError: LocalizedError {

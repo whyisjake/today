@@ -228,8 +228,202 @@ final class SyncOutcomeTests: XCTestCase {
             newLastModified: nil, newEtag: nil, finalURL: nil
         )
         // Must not trap; the feed is simply skipped.
-        await BackgroundFeedSync.insertArticlesInChunks(parsedResults: [parsed], container: container)
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: [parsed], container: container
+        )
         XCTAssertEqual(try articleCount(), 0)
+        XCTAssertEqual(summary.saveCount, 0, "nothing changed, so there is nothing to save")
+    }
+
+    /// The deleted feed sits in the middle of a batch. It is skipped, and the feeds either
+    /// side of it are saved together.
+    func testDeletedFeedInsideABatchIsSkippedAndTheRestOfTheBatchIsSaved() async throws {
+        let feeds = try makeFeeds(3)
+        let doomedID = feeds[1].persistentModelID
+        let context = ModelContext(container)
+        let doomedURL = feeds[1].url
+        let doomed = try XCTUnwrap(
+            try context.fetch(FetchDescriptor<Feed>(predicate: #Predicate { $0.url == doomedURL })).first
+        )
+        context.delete(doomed)
+        try context.save()
+
+        let parsed = [
+            Self.modified(feeds[0].persistentModelID, guids: ["a1", "a2"]),
+            Self.modified(doomedID, guids: ["b1", "b2"]),
+            Self.modified(feeds[2].persistentModelID, guids: ["c1"])
+        ]
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: parsed, container: container
+        )
+
+        XCTAssertEqual(try guids(), ["a1", "a2", "c1"], "the deleted feed's articles must not be inserted")
+        XCTAssertEqual(summary.insertedArticleCount, 3)
+        XCTAssertEqual(summary.saveCount, 1, "two article-bearing feeds are under one batch")
+        XCTAssertNotNil(try refetch(feeds[0]).lastFetched)
+        XCTAssertNotNil(try refetch(feeds[2]).lastFetched)
+    }
+
+    // MARK: - Save cadence
+
+    /// A save is what refreshes every `@Query` on the main context, so this is the number
+    /// the catch-up is trying to keep small.
+    func testFeedsThatAllReturn304ShareOneSave() async throws {
+        let feeds = try makeFeeds(12)
+        let parsed = feeds.map { Self.notModified($0.persistentModelID, etag: "\"kept\"") }
+
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: parsed, container: container
+        )
+
+        XCTAssertEqual(summary.saveCount, 1, "feeds with no new article must share one save")
+        XCTAssertEqual(summary.insertedArticleCount, 0)
+        // Read through a fresh context: only what reached the store counts.
+        for feed in feeds {
+            let stored = try refetch(feed)
+            XCTAssertNotNil(stored.lastFetched, "\(feed.url) lastFetched was not persisted")
+            XCTAssertEqual(stored.httpEtag, "\"kept\"")
+        }
+    }
+
+    func testTwelveArticleBearingFeedsSaveInBatchesOfFive() async throws {
+        XCTAssertEqual(BackgroundFeedSync.articleFeedsPerSave, 5, "the bound below assumes K of 5")
+        let feeds = try makeFeeds(12)
+        let parsed = feeds.enumerated().map { index, feed in
+            Self.modified(feed.persistentModelID, guids: ["f\(index)-1", "f\(index)-2"])
+        }
+
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: parsed, container: container
+        )
+
+        XCTAssertLessThanOrEqual(summary.saveCount, 3, "twelve feeds at K of 5 is 5 + 5 + 2")
+        XCTAssertGreaterThan(summary.saveCount, 1, "one terminal save for the whole sync is the stall this avoids")
+        XCTAssertEqual(summary.insertedArticleCount, 24)
+        XCTAssertEqual(try articleCount(), 24)
+        let expected = (0..<12).flatMap { ["f\($0)-1", "f\($0)-2"] }.sorted()
+        XCTAssertEqual(try guids(), expected, "every article must be present afterwards")
+        for feed in feeds {
+            XCTAssertNotNil(try refetch(feed).lastFetched)
+        }
+    }
+
+    /// Unchanged feeds do not count towards a batch: they ride along with the next flush.
+    func testUnchangedFeedsBetweenArticleFeedsDoNotAddSaves() async throws {
+        let feeds = try makeFeeds(9)
+        // Three article-bearing feeds, each followed by two that return 304.
+        let parsed = feeds.enumerated().map { index, feed in
+            index % 3 == 0
+                ? Self.modified(feed.persistentModelID, guids: ["g\(index)"])
+                : Self.notModified(feed.persistentModelID)
+        }
+
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: parsed, container: container
+        )
+
+        XCTAssertEqual(summary.saveCount, 1)
+        XCTAssertEqual(try articleCount(), 3)
+        for feed in feeds {
+            XCTAssertNotNil(try refetch(feed).lastFetched)
+        }
+    }
+
+    /// A modified response whose articles are all already stored is not article-bearing.
+    func testAModifiedFeedWithNoNewArticlesSharesTheFinalSave() async throws {
+        let feeds = try makeFeeds(7)
+        let first = feeds.map { Self.modified($0.persistentModelID, guids: ["only-\($0.url)"]) }
+        await BackgroundFeedSync.insertArticlesInChunks(parsedResults: first, container: container)
+        XCTAssertEqual(try articleCount(), 7)
+
+        // Same GUIDs again: nothing new anywhere.
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: first, container: container
+        )
+
+        XCTAssertEqual(summary.insertedArticleCount, 0)
+        XCTAssertEqual(summary.saveCount, 1)
+        XCTAssertEqual(try articleCount(), 7, "dedup must hold inside a batch")
+    }
+
+    func testFeedHealthJoinsTheFinalSave() async throws {
+        let feeds = try makeFeeds(4)
+        let broken = try makeFeed(url: "https://broken.example.com/rss.xml")
+        let parsed = feeds.map { Self.notModified($0.persistentModelID) }
+
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: parsed,
+            failures: [FeedFailure(id: broken.persistentModelID, message: "boom")],
+            container: container
+        )
+
+        XCTAssertEqual(summary.saveCount, 1, "feed health must not cost a save of its own")
+        let stored = try refetch(broken)
+        XCTAssertEqual(stored.lastSyncError, "boom")
+        XCTAssertEqual(stored.consecutiveSyncFailureCount, 1)
+    }
+
+    func testNothingToInsertMakesNoSave() async throws {
+        let summary = await BackgroundFeedSync.insertArticlesInChunks(
+            parsedResults: [], container: container
+        )
+        XCTAssertEqual(summary, BackgroundFeedSync.InsertionSummary())
+    }
+
+    /// Cancellation lands between feeds, in the middle of the second batch. Everything up to
+    /// that point is flushed and nothing after it is touched.
+    func testCancellingAfterTheSeventhFeedPersistsFeedsOneToSevenAndNothingLater() async throws {
+        let feeds = try makeFeeds(12)
+        let parsed = feeds.enumerated().map { index, feed in
+            Self.modified(feed.persistentModelID, guids: ["f\(index)-1", "f\(index)-2"])
+        }
+        let container = try XCTUnwrap(self.container)
+
+        let task = Task {
+            await BackgroundFeedSync.insertArticlesInChunks(
+                parsedResults: parsed,
+                container: container,
+                afterEachFeed: { processed in
+                    // Cancel from inside the insertion, so the point is exact.
+                    if processed == 7 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            )
+        }
+        let summary = await task.value
+
+        let expected = (0..<7).flatMap { ["f\($0)-1", "f\($0)-2"] }.sorted()
+        XCTAssertEqual(try guids(), expected, "feeds one to seven complete, nothing from eight onwards")
+        XCTAssertEqual(summary.insertedArticleCount, 14)
+        XCTAssertLessThanOrEqual(summary.saveCount, 2, "one full batch, then the flush on cancellation")
+        for (index, feed) in feeds.enumerated() {
+            let stored = try refetch(feed)
+            if index < 7 {
+                XCTAssertNotNil(stored.lastFetched, "feed \(index + 1) was not persisted")
+            } else {
+                XCTAssertNil(stored.lastFetched, "feed \(index + 1) must be untouched")
+            }
+        }
+    }
+
+    /// The whole pipeline, to pin the cadence where it is actually driven from.
+    func testSyncAllFeedsStoresEveryArticleFromTwelveFeeds() async throws {
+        for index in 0..<12 {
+            try registerFeed(url: "https://batch-\(index).example.com/rss.xml", body: """
+            <?xml version="1.0"?>
+            <rss version="2.0"><channel><title>T</title>
+            <item><title>A</title><link>https://example.com/\(index)/a</link><guid>s\(index)-a</guid></item>
+            <item><title>B</title><link>https://example.com/\(index)/b</link><guid>s\(index)-b</guid></item>
+            </channel></rss>
+            """)
+        }
+        _ = try makeFeed(url: "https://unmapped.example.com/rss.xml")
+
+        await BackgroundFeedSync.syncAllFeeds(container: container, session: mockSession)
+
+        XCTAssertEqual(try guids(), (0..<12).flatMap { ["s\($0)-a", "s\($0)-b"] }.sorted())
+        let feeds = try ModelContext(container).fetch(FetchDescriptor<Feed>())
+        XCTAssertEqual(feeds.filter { $0.lastFetched != nil }.count, 12)
+        XCTAssertEqual(feeds.filter { $0.consecutiveSyncFailureCount == 1 }.count, 1)
     }
 
     // MARK: - Helpers
@@ -241,6 +435,42 @@ final class SyncOutcomeTests: XCTestCase {
         context.insert(feed)
         try context.save()
         return feed
+    }
+
+    private func makeFeeds(_ count: Int) throws -> [Feed] {
+        let context = ModelContext(container)
+        let feeds = (0..<count).map {
+            Feed(title: "Feed \($0)", url: "https://feed-\($0).example.com/rss.xml", category: "Tech")
+        }
+        feeds.forEach(context.insert)
+        try context.save()
+        return feeds
+    }
+
+    private static func notModified(_ id: PersistentIdentifier, etag: String? = nil) -> ParsedFeedData {
+        ParsedFeedData(
+            feedID: id, articles: [], wasModified: false,
+            newLastModified: nil, newEtag: etag, finalURL: nil
+        )
+    }
+
+    private static func modified(_ id: PersistentIdentifier, guids: [String]) -> ParsedFeedData {
+        ParsedFeedData(
+            feedID: id,
+            articles: guids.map {
+                RSSParser.ParsedArticle(
+                    title: $0, link: "https://example.com/\($0)", description: nil, content: nil,
+                    contentEncoded: nil, imageUrl: nil, publishedDate: nil, author: nil, guid: $0,
+                    redditSubreddit: nil, redditCommentsUrl: nil, redditPostId: nil,
+                    audioUrl: nil, audioDuration: nil, audioType: nil
+                )
+            },
+            wasModified: true, newLastModified: nil, newEtag: nil, finalURL: nil
+        )
+    }
+
+    private func guids() throws -> [String] {
+        try ModelContext(container).fetch(FetchDescriptor<Article>()).map(\.guid).sorted()
     }
 
     private func registerResponse(url: String, body: String) throws {
