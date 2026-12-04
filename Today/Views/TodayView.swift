@@ -12,7 +12,6 @@ import Combine
 struct TodayView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openURL) private var openURL
-    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject private var categoryManager = CategoryManager.shared
     @ObservedObject private var syncManager = BackgroundSyncManager.shared
@@ -91,7 +90,7 @@ struct TodayView: View {
     /// Whether the store holds any articles at all, used to distinguish "no articles yet"
     /// from "your filters hid everything".
     private var storeHasArticles: Bool {
-        ((try? modelContext.fetchCount(FetchDescriptor<Article>())) ?? 0) > 0
+        ArticleQuery.storeHasArticles(in: modelContext)
     }
 
     /// Whether any feed is subscribed. Only read while an empty state is on screen.
@@ -145,28 +144,7 @@ struct TodayView: View {
         }
         // The moments the window may move. Each is an event; the state decides whether it
         // means a re-resolve. Nothing here runs from `body`.
-        .task {
-            if syncManager.isSyncInProgress {
-                send(.syncStarted(now: .now))
-            }
-            // The first run resolves. Later runs (returning to this tab) are treated like
-            // the scene becoming active.
-            send(.sceneBecameActive(now: .now, calendar: .current))
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                send(.sceneBecameActive(now: .now, calendar: .current))
-            }
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
-                .receive(on: DispatchQueue.main)
-        ) { _ in
-            send(.dayChanged(now: .now))
-        }
-        .onChange(of: syncManager.isSyncInProgress) { _, isSyncing in
-            send(isSyncing ? .syncStarted(now: .now) : .syncEnded(now: .now))
-        }
+        .modifier(ArticleWindowEvents(send: send))
         .onChange(of: showAltCategory) { _, _ in
             // A category from the other side of the Alt setting has nothing visible.
             selectedCategory = "All"
@@ -197,10 +175,7 @@ struct TodayView: View {
         let filteredArticles = derived.visible
         // "No visible article" for the fallback: category and Alt only, so a list emptied
         // by hide-read, favourites-only or search keeps its own empty state.
-        let windowHasVisibleArticle = window.contains {
-            ArticleQuery.matchesAltVisibility($0, altVisible: showAltCategory)
-                && ArticleQuery.matchesSelection($0, selection: selection)
-        }
+        let windowHasVisibleArticle = derived.hasVisibleArticle
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -235,139 +210,130 @@ struct TodayView: View {
 
                 // Articles list
                 Group {
-                if windowState.mode == .resolving {
-                    // Nothing list-shaped until the first resolve has landed, so an empty
-                    // state cannot flash over a store that has articles.
-                    Color.clear
-                } else if filteredArticles.isEmpty {
-                    // Inside a scroll view so every empty state can be pulled to refresh.
-                    ScrollView {
-                        emptyState
-                            .containerRelativeFrame([.horizontal, .vertical])
-                    }
-                    .refreshable {
-                        await refreshFeeds()
-                    }
-                } else {
-                    List {
-                        ForEach(filteredArticles, id: \.persistentModelID) { article in
-                            Button {
-                                // Handle short articles based on user preference
-                                if article.hasMinimalContent && !article.isRedditPost {
-                                    switch shortArticleBehavior {
-                                    case .openInBrowser:
-                                        // Open in default browser (Safari)
-                                        if let url = article.articleURL {
-                                            openURL(url)
-                                            article.isRead = true
-                                            try? modelContext.save()
+                    if windowState.mode == .resolving {
+                        // Nothing list-shaped until the first resolve has landed, so an empty
+                        // state cannot flash over a store that has articles.
+                        Color.clear
+                    } else if filteredArticles.isEmpty {
+                        // Inside a scroll view so every empty state can be pulled to refresh.
+                        ScrollView {
+                            emptyState
+                                .containerRelativeFrame([.horizontal, .vertical])
+                        }
+                        .refreshable {
+                            await refreshFeeds()
+                        }
+                    } else {
+                        List {
+                            ForEach(filteredArticles, id: \.persistentModelID) { article in
+                                Button {
+                                    // Handle short articles based on user preference
+                                    if article.hasMinimalContent && !article.isRedditPost {
+                                        switch shortArticleBehavior {
+                                        case .openInBrowser:
+                                            // Open in default browser (Safari)
+                                            if let url = article.articleURL {
+                                                openURL(url)
+                                                article.isRead = true
+                                                try? modelContext.save()
+                                            }
+                                        case .openInAppBrowser, .openInArticleView:
+                                            // Open in-app (either web view or article detail)
+                                            let context = filteredArticles.map { $0.persistentModelID }
+                                            navigationState = NavigationState(
+                                                articleID: article.persistentModelID,
+                                                context: context
+                                            )
                                         }
-                                    case .openInAppBrowser, .openInArticleView:
-                                        // Open in-app (either web view or article detail)
+                                    } else {
+                                        // Regular articles always open in-app
                                         let context = filteredArticles.map { $0.persistentModelID }
                                         navigationState = NavigationState(
                                             articleID: article.persistentModelID,
                                             context: context
                                         )
                                     }
-                                } else {
-                                    // Regular articles always open in-app
-                                    let context = filteredArticles.map { $0.persistentModelID }
-                                    navigationState = NavigationState(
-                                        articleID: article.persistentModelID,
-                                        context: context
-                                    )
-                                }
-                            } label: {
-                                HStack {
-                                    ArticleRowView(article: article, fontOption: fontOption)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .id(article.persistentModelID)
-                            .onAppear {
-                                guard article.persistentModelID == filteredArticles.first?.persistentModelID else { return }
-                                firstRowID = article.persistentModelID
-                                // If first article appears and we're viewing multiple days, reset to today
-                                if daysToLoad > 1 {
-                                    resetToToday()
-                                }
-                                // Also collapses a fallback range extended by Load Previous.
-                                send(.firstRowAppeared)
-                            }
-                            .onDisappear {
-                                if article.persistentModelID == firstRowID {
-                                    send(.firstRowDisappeared)
-                                }
-                            }
-                            .swipeActions(edge: .leading) {
-                                Button {
-                                    toggleRead(article)
                                 } label: {
-                                    Label(
-                                        article.isRead ? "Unread" : "Read",
-                                        systemImage: article.isRead ? "envelope.badge" : "envelope.open"
-                                    )
-                                }
-                                .tint(.accentColor)
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button {
-                                    toggleFavorite(article)
-                                } label: {
-
-                                    Label(
-                                        article.isFavorite ? "Unfavorite" : "Favorite",
-                                        systemImage: article.isFavorite ? "star.slash" : "star.fill"
-                                    )
-                                }
-                                .tint(.yellow)
-                            }
-                        }
-
-                        // Load more days button at the bottom. Hidden in the fallback once
-                        // there is no earlier day with articles.
-                        if windowState.canLoadPrevious {
-                        Button {
-                            loadMoreDays()
-                        } label: {
-                            HStack {
-                                Spacer()
-                                VStack(spacing: 8) {
-                                    Text("Load Previous Day")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                    if let previousDayLabel {
-                                        Text(previousDayLabel)
+                                    HStack {
+                                        ArticleRowView(article: article, fontOption: fontOption)
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
                                             .font(.caption)
-                                            .foregroundStyle(.tertiary)
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
-                                Spacer()
+                                .buttonStyle(.plain)
+                                .id(article.persistentModelID)
+                                .modifier(FirstRowTracking(
+                                    isFirst: article.persistentModelID == filteredArticles.first?.persistentModelID,
+                                    rowID: article.persistentModelID,
+                                    firstRowID: $firstRowID,
+                                    send: firstRowEvent
+                                ))
+                                .swipeActions(edge: .leading) {
+                                    Button {
+                                        toggleRead(article)
+                                    } label: {
+                                        Label(
+                                            article.isRead ? "Unread" : "Read",
+                                            systemImage: article.isRead ? "envelope.badge" : "envelope.open"
+                                        )
+                                    }
+                                    .tint(.accentColor)
+                                }
+                                .swipeActions(edge: .trailing) {
+                                    Button {
+                                        toggleFavorite(article)
+                                    } label: {
+
+                                        Label(
+                                            article.isFavorite ? "Unfavorite" : "Favorite",
+                                            systemImage: article.isFavorite ? "star.slash" : "star.fill"
+                                        )
+                                    }
+                                    .tint(.yellow)
+                                }
                             }
-                            .padding()
+
+                            // Load more days button at the bottom. Hidden in the fallback once
+                            // there is no earlier day with articles.
+                            if windowState.canLoadPrevious {
+                                Button {
+                                    loadMoreDays()
+                                } label: {
+                                    HStack {
+                                        Spacer()
+                                        VStack(spacing: 8) {
+                                            Text("Load Previous Day")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                            if let previousDayLabel {
+                                                Text(previousDayLabel)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding()
+                                }
+                                .listRowBackground(Color.clear)
+                            }
                         }
-                        .listRowBackground(Color.clear)
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .refreshable {
+                            await refreshFeeds()
                         }
+                        // A different window is a different list: start it at the top rather
+                        // than at the old list's scroll offset. Load Previous keeps the anchor,
+                        // so it keeps the position.
+                        .id(windowState.fallbackBounds?.anchor)
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .refreshable {
-                        await refreshFeeds()
-                    }
-                    // A different window is a different list: start it at the top rather
-                    // than at the old list's scroll offset. Load Previous keeps the anchor,
-                    // so it keeps the position.
-                    .id(windowState.fallbackBounds?.anchor)
-                }
                 }
                 .overlay(alignment: .top) {
                     if windowState.showsNewArticlesControl {
-                        newArticlesControl
+                        NewArticlesButton { send(.newArticlesTapped) }
                     }
                 }
             }
@@ -556,43 +522,16 @@ struct TodayView: View {
             )
         } else if !searchText.isEmpty && storeHasArticles {
             ContentUnavailableView.search(text: searchText)
-        } else if !storeHasFeeds {
-            ContentUnavailableView(
-                "No Articles Yet",
-                systemImage: "doc.text",
-                description: Text("Add some RSS feeds to get started")
-            )
-        } else if syncManager.isSyncInProgress && !storeHasArticles {
-            ContentUnavailableView(
-                "Fetching Articles",
-                systemImage: "arrow.triangle.2.circlepath",
-                description: Text("Your feeds are syncing for the first time.")
-            )
         } else {
-            ContentUnavailableView(
-                "No Articles Yet",
-                systemImage: "doc.text",
-                description: Text("Nothing has been fetched yet. Pull down to refresh.")
+            ArticleListEmptyContent(
+                emptyCase: .resolve(
+                    hasFeeds: storeHasFeeds,
+                    isSyncing: syncManager.isSyncInProgress,
+                    storeHasArticles: storeHasArticles
+                ),
+                nothingFetchedHint: Text("Nothing has been fetched yet. Pull down to refresh.")
             )
         }
-    }
-
-    /// Shown over "Latest from <date>" once newer articles exist. The list is held still
-    /// while a sync runs, so this is how the reader moves to them.
-    private var newArticlesControl: some View {
-        Button {
-            send(.newArticlesTapped)
-        } label: {
-            Label("New articles", systemImage: "arrow.up")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .foregroundStyle(.white)
-                .background(Color.accentColor, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
-        .padding(.top, 8)
     }
 
     private func filterMenu(_ derived: ArticleQuery.Derived) -> some View {
@@ -784,6 +723,15 @@ struct TodayView: View {
 
     private func resetToToday() {
         daysToLoad = 1
+    }
+
+    /// `send` for the head row. Reaching the top while viewing several days drops back to
+    /// today before the state hears about it.
+    private func firstRowEvent(_ event: ArticleWindowState.Event) {
+        if case .firstRowAppeared = event, daysToLoad > 1 {
+            resetToToday()
+        }
+        send(event)
     }
 
     private func toggleAltCategory() {

@@ -177,25 +177,20 @@ nonisolated enum Perf {
     /// caller is a `@concurrent` function and is off the main thread whatever the parser
     /// does, which is exactly how a main-actor parser went unnoticed behind entry-point
     /// asserts.
-    final class ParseThreadProbe: @unchecked Sendable {
-        private let lock = NSLock()
-        private var ranOnMain: Bool?
+    final class ParseThreadProbe: Sendable {
+        private let ranOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
 
         init() {}
 
         /// Call as the first statement of the parse body.
         func recordCurrentThread() {
             let isMain = Thread.isMainThread
-            lock.lock()
-            ranOnMain = isMain
-            lock.unlock()
+            ranOnMain.withLock { $0 = isMain }
         }
 
         /// `nil` until a parse body has recorded a reading.
         var ranOnMainThread: Bool? {
-            lock.lock()
-            defer { lock.unlock() }
-            return ranOnMain
+            ranOnMain.withLock { $0 }
         }
     }
 

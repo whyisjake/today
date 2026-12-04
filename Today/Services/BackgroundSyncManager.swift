@@ -201,10 +201,10 @@ class BackgroundSyncManager: ObservableObject {
 
     /// Sync, and return when the sync this call started *or joined* has finished.
     ///
-    /// This is what pull-to-refresh awaits. It replaces a loop in `TodayView.refreshFeeds`
-    /// that called `triggerManualSync()` and then polled `isSyncInProgress`: the spawned
-    /// task had not yet claimed the flag when the first poll ran, so the loop saw `false`
-    /// and the refresh indicator went away before the sync had started.
+    /// This is what pull-to-refresh awaits. Calling `triggerManualSync()` and then polling
+    /// `isSyncInProgress` does not work: the spawned task has not yet claimed the flag when
+    /// the first poll runs, so the poll sees `false` and the refresh indicator goes away
+    /// before the sync has started.
     ///
     /// The caller is parked as a waiter rather than awaiting `performBackgroundSync`
     /// directly, for two reasons. A caller that arrives mid-sync has nothing of its own to
@@ -218,9 +218,9 @@ class BackgroundSyncManager: ObservableObject {
             // resumes this waiter, whether that is the task started below or a sync already
             // in flight that turns the task below away at the overlap guard.
             syncWaiters.append(continuation)
-            // `isSyncStartScheduled` covers the gap the old poll fell into: a second caller
-            // in the same main-actor turn finds the flag still unclaimed, and would
-            // otherwise start a task of its own.
+            // `isSyncStartScheduled` covers the gap before the spawned task claims the flag:
+            // a second caller in the same main-actor turn finds it still unclaimed, and
+            // would otherwise start a task of its own.
             if !isSyncInProgress && !isSyncStartScheduled {
                 isSyncStartScheduled = true
                 Task {

@@ -128,7 +128,7 @@ enum ArticleQuery {
         now: Date = .now,
         calendar: Calendar = .current
     ) -> FetchDescriptor<Article> {
-        let lowerBound = calendar.date(byAdding: .day, value: -(daysBack + marginDays), to: now) ?? now
+        let lowerBound = rollingCutoff(daysBack: daysBack + marginDays, now: now, calendar: calendar)
         var descriptor = FetchDescriptor<Article>(
             predicate: #Predicate { $0.publishedDate >= lowerBound },
             sortBy: [SortDescriptor(\Article.publishedDate, order: .reverse)]
@@ -215,8 +215,7 @@ enum ArticleQuery {
                 selection: selection, altVisible: altVisible, through: upperBound
             )
             guard let candidate = try? context.fetch(descriptor).first else { return nil }
-            if matchesAltVisibility(candidate, altVisible: altVisible)
-                && matchesSelection(candidate, selection: selection) {
+            if isVisible(candidate, selection: selection, altVisible: altVisible) {
                 return candidate.publishedDate
             }
             upperBound = justBefore(candidate.publishedDate)
@@ -369,7 +368,8 @@ enum ArticleQuery {
         }
     }
 
-    private static func isAltCategory(_ category: String) -> Bool {
+    /// Whether a feed category is the Alt one, in any casing.
+    static func isAltCategory(_ category: String) -> Bool {
         category.lowercased() == "alt"
     }
 
@@ -386,8 +386,13 @@ enum ArticleQuery {
         now: Date = .now,
         calendar: Calendar = .current
     ) -> Bool {
-        let cutoff = calendar.date(byAdding: .day, value: -daysBack, to: now) ?? now
-        return article.publishedDate >= cutoff
+        article.publishedDate >= rollingCutoff(daysBack: daysBack, now: now, calendar: calendar)
+    }
+
+    /// Exactly `daysBack` days before `now`, with no rounding to midnight: the lower bound
+    /// of a rolling window.
+    static func rollingCutoff(daysBack: Int, now: Date, calendar: Calendar = .current) -> Date {
+        calendar.date(byAdding: .day, value: -daysBack, to: now) ?? now
     }
 
     /// Store-wide totals excluding alt-category articles, counted exactly.
@@ -406,7 +411,7 @@ enum ArticleQuery {
         )) ?? 0
 
         let feeds = (try? context.fetch(FetchDescriptor<Feed>())) ?? []
-        let altFeedIDs = feeds.filter { $0.category.lowercased() == "alt" }.map(\.id)
+        let altFeedIDs = feeds.filter { isAltCategory($0.category) }.map(\.id)
 
         var altTotal = 0
         var altUnread = 0
@@ -420,6 +425,14 @@ enum ArticleQuery {
         }
 
         return (max(total - altTotal, 0), max(unread - altUnread, 0))
+    }
+
+    /// Whether the store holds any article at all, visible or not. One `fetchLimit` 1
+    /// fetch rather than a count over the whole table.
+    static func storeHasArticles(in context: ModelContext) -> Bool {
+        var descriptor = FetchDescriptor<Article>()
+        descriptor.fetchLimit = 1
+        return !((try? context.fetch(descriptor)) ?? []).isEmpty
     }
 
     /// Count-only descriptor for the store-wide totals.
@@ -440,7 +453,7 @@ enum ArticleQuery {
     /// Mirrors TodayView exactly, including the asymmetry for articles with no feed:
     /// included when alt is hidden (`nil != "alt"`), excluded when alt is shown.
     static func matchesAltVisibility(_ article: Article, altVisible: Bool) -> Bool {
-        let isAlt = article.feed?.category.lowercased() == "alt"
+        let isAlt = article.feed.map { isAltCategory($0.category) } ?? false
         return altVisible ? isAlt : !isAlt
     }
 
@@ -457,6 +470,17 @@ enum ArticleQuery {
         }
     }
 
+    /// Visible for the selection and the alt setting: the scope the window resolver, the
+    /// probe and the list all share, before hide-read, favourites-only and search.
+    static func isVisible(
+        _ article: Article,
+        selection: ArticleSelection,
+        altVisible: Bool
+    ) -> Bool {
+        matchesAltVisibility(article, altVisible: altVisible)
+            && matchesSelection(article, selection: selection)
+    }
+
     /// The window narrowed to what the list should display.
     static func applyInMemoryFilters(
         _ articles: [Article],
@@ -467,8 +491,7 @@ enum ArticleQuery {
         searchText: String
     ) -> [Article] {
         let scoped = articles.filter {
-            matchesAltVisibility($0, altVisible: altVisible)
-                && matchesSelection($0, selection: selection)
+            isVisible($0, selection: selection, altVisible: altVisible)
         }
         return applyDisplayFilters(
             scoped,
@@ -506,6 +529,9 @@ enum ArticleQuery {
     struct Derived {
         /// What the list renders.
         var visible: [Article] = []
+        /// Whether the window holds an article visible for the selection and the alt
+        /// setting, judged before hide-read, favourites-only and search.
+        var hasVisibleArticle = false
         /// Counted over the window scoped by selection only — **not** by alt visibility,
         /// and before hideRead/favoritesOnly/search.
         ///
@@ -560,6 +586,7 @@ enum ArticleQuery {
             if matchesSelection { scoped.append(article) }
         }
 
+        derived.hasVisibleArticle = !scoped.isEmpty
         derived.visible = applyDisplayFilters(
             scoped,
             hideRead: hideRead,

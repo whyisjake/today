@@ -103,7 +103,7 @@ struct TodayApp: App {
         // `defaults write` from the host is silently ignored. Clearing it from in here is
         // the only reliable way to measure the sync path repeatedly.
         if ProcessInfo.processInfo.arguments.contains("-ForceSyncOnLaunch") {
-            UserDefaults.standard.removeObject(forKey: "com.today.lastGlobalSyncDate")
+            UserDefaults.standard.removeObject(forKey: FeedManager.lastGlobalSyncKey)
             print("🔁 [Debug] Cleared sync date — this launch will sync")
         }
 
@@ -392,7 +392,7 @@ struct TodayApp: App {
             print("🧹 [Debug] Deleted \(articles.count) articles for cold-launch test")
         }
         // Clear the last sync date so checkAndSyncIfNeeded() treats this as a stale launch
-        UserDefaults.standard.removeObject(forKey: "com.today.lastGlobalSyncDate")
+        UserDefaults.standard.removeObject(forKey: FeedManager.lastGlobalSyncKey)
         print("🧹 [Debug] Reset sync date — app will sync on next launch")
     }
 
@@ -548,7 +548,7 @@ nonisolated enum StaleStoreHarness {
         let interval = Perf.begin(.staleStoreHarness, "\(days) days")
 
         // First, so a launch sync gated on needsSync() cannot be skipped by a recent date.
-        defaults.removeObject(forKey: "com.today.lastGlobalSyncDate")
+        defaults.removeObject(forKey: FeedManager.lastGlobalSyncKey)
 
         let context = ModelContext(container)
 

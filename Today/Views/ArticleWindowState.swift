@@ -136,6 +136,17 @@ struct ArticleWindowState: Equatable {
         }
     }
 
+    /// Whether `probeDescriptor` returns a fetch in this mode. The clamp is only moved
+    /// while it does: elsewhere nothing reads it, and writing it would change the state,
+    /// and so re-render its owner, for no effect. Every way into a probing mode goes
+    /// through `apply`, which sets the clamp.
+    private var hasProbe: Bool {
+        switch mode {
+        case .latest, .empty: return true
+        case .resolving, .today: return false
+        }
+    }
+
     /// The list may move by itself only when nothing is arriving and the reader has not
     /// started reading it.
     private var mayMoveToNewerArticles: Bool {
@@ -168,12 +179,12 @@ struct ArticleWindowState: Equatable {
 
         case .syncStarted(let now):
             isSyncing = true
-            probeReferenceDate = now
+            if hasProbe { probeReferenceDate = now }
             return .none
 
         case .syncEnded(let now):
             isSyncing = false
-            probeReferenceDate = now
+            if hasProbe { probeReferenceDate = now }
             switch mode {
             case .latest: return mayMoveToNewerArticles ? .resolve : .none
             case .empty: return .resolve
@@ -303,8 +314,8 @@ struct ArticleWindowState: Equatable {
     // MARK: - Queries
 
     /// Lower bound of the compact Today list's normal window: 00:00 yesterday. The sidebar
-    /// has its own, further down. Podcasts
-    /// have no date window, so every episode is inside it.
+    /// has its own, further down. Podcasts have no date window, so every episode is
+    /// inside it.
     static func normalWindowStart(
         selection: ArticleSelection,
         now: Date,
@@ -348,7 +359,7 @@ struct ArticleWindowState: Equatable {
         now: Date,
         calendar: Calendar = .current
     ) -> Date {
-        calendar.date(byAdding: .day, value: -daysBack, to: now) ?? now
+        ArticleQuery.rollingCutoff(daysBack: daysBack, now: now, calendar: calendar)
     }
 
     /// `listDescriptor` for a surface whose normal window is the rolling `daysBack` days
@@ -401,6 +412,7 @@ struct ArticleWindowState: Equatable {
     /// In Latest it looks for a visible article newer than the anchor. In Empty it looks
     /// for any visible article at all.
     func probeDescriptor(selection: ArticleSelection, altVisible: Bool) -> FetchDescriptor<Article>? {
+        // Keep in step with `hasProbe`.
         let after: Date
         switch mode {
         case .latest(let bounds): after = bounds.anchor

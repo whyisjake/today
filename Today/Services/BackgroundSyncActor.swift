@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import os
 import SwiftData
 
 /// Parsed feed data ready for insertion
@@ -85,7 +86,7 @@ nonisolated enum SyncIsolation {
         #if DEBUG
         guard isSyncPipeline else { return }
         guardedEntries.increment(site)
-        assert(!Thread.isMainThread, "\(site.rawValue) ran on the main thread during a sync")
+        assert(!isViolation(), "\(site.rawValue) ran on the main thread during a sync")
         #endif
     }
 
@@ -97,20 +98,15 @@ nonisolated enum SyncIsolation {
     /// and switched off — an annotation that looks right and does nothing.
     static let guardedEntries = GuardedEntryCounter()
 
-    final class GuardedEntryCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var counts: [Site: Int] = [:]
+    final class GuardedEntryCounter: Sendable {
+        private let counts = OSAllocatedUnfairLock<[Site: Int]>(initialState: [:])
 
         fileprivate func increment(_ site: Site) {
-            lock.lock()
-            counts[site, default: 0] += 1
-            lock.unlock()
+            counts.withLock { $0[site, default: 0] += 1 }
         }
 
         func count(_ site: Site) -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return counts[site, default: 0]
+            counts.withLock { $0[site, default: 0] }
         }
     }
     #endif
@@ -204,7 +200,7 @@ nonisolated enum BackgroundFeedSync {
             // total failure meant the app refused to retry for two hours precisely when it
             // most needed to — offline at launch, or a DNS blip, and the feeds stay stale.
             if parsedResults.hadAnySuccess {
-                UserDefaults.standard.set(syncStartTime, forKey: "com.today.lastGlobalSyncDate")
+                UserDefaults.standard.set(syncStartTime, forKey: FeedManager.lastGlobalSyncKey)
                 let duration = Date().timeIntervalSince(syncStartTime)
                 Perf.log("✅ [Sync] Completed in \(String(format: "%.1f", duration))s")
             } else {
@@ -222,11 +218,10 @@ nonisolated enum BackgroundFeedSync {
 
     /// How many article-bearing feeds are inserted before their changes are saved.
     ///
-    /// Each save refreshes every `@Query` on the main context, so saving per feed made a
-    /// catch-up refresh the list once per feed: the baseline counted 11 saves for 10
-    /// article-bearing feeds. One save for the whole sync is the other extreme and was
-    /// rejected earlier, because it is a single large invalidation and a failure part-way
-    /// loses every feed's work. Five keeps a flush well short of a whole sync.
+    /// Each save refreshes every `@Query` on the main context, so saving per feed makes a
+    /// catch-up refresh the list once per feed. One save for the whole sync is the other
+    /// extreme: a single large invalidation, and a failure part-way loses every feed's
+    /// work. Five keeps a flush well short of a whole sync.
     static let articleFeedsPerSave = 5
 
     /// Fetch and parse every feed off the main thread, keeping a fixed number in flight.
