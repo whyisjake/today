@@ -215,11 +215,20 @@ final class BackgroundSyncManagerTests: XCTestCase {
     func testTwoRapidManualSyncsRunOnlyOnce() async {
         manager.modelContainer = container
 
+        // Wait on what the flag *published*, not on its value at the moment of a poll. A
+        // sync over an empty store can claim and release the flag inside one 5 ms poll
+        // interval, and did once `Perf` stopped hopping to the main actor on the sync path:
+        // sampling `isSyncInProgress` then never saw `true` and timed out, although the
+        // sync had run exactly once.
+        var history: [Bool] = []
+        let historyToken = manager.$isSyncInProgress.sink { history.append($0) }
+        defer { historyToken.cancel() }
+
         let observed = await recordingFlag {
             manager.triggerManualSync()
             manager.triggerManualSync()
-            await waitUntil("a sync starts") { self.manager.isSyncInProgress }
-            await waitUntil("it finishes") { !self.manager.isSyncInProgress }
+            await waitUntil("a sync starts") { history.contains(true) }
+            await waitUntil("it finishes") { history.contains(true) && history.last == false }
             // Give a second sync, had the guard failed to turn it away, time to show up.
             try? await Task.sleep(for: .milliseconds(200))
         }

@@ -16,7 +16,9 @@ import os
 
 /// The phases we measure. Keep this list small and meaningful — a signpost nobody
 /// reads is just noise on the timeline.
-enum PerfPhase: CaseIterable {
+///
+/// `nonisolated` because this module is main-actor by default. See the note on `Perf`.
+nonisolated enum PerfPhase: CaseIterable {
     // Launch
     case appInit
     case defaultFeedSetup
@@ -27,12 +29,16 @@ enum PerfPhase: CaseIterable {
     case syncTotal
     case syncFetchParse
     case syncFeedFetch
+    case syncFeedParse
     case syncInsert
     case syncOPML
 
     // Read path
     case articleListDerivation
     case articleCountAggregate
+
+    // Debug harness
+    case staleStoreHarness
 
     var name: StaticString {
         switch self {
@@ -43,10 +49,12 @@ enum PerfPhase: CaseIterable {
         case .syncTotal: return "sync-total"
         case .syncFetchParse: return "sync-fetch-parse"
         case .syncFeedFetch: return "sync-feed-fetch"
+        case .syncFeedParse: return "sync-feed-parse"
         case .syncInsert: return "sync-insert"
         case .syncOPML: return "sync-opml"
         case .articleListDerivation: return "article-list-derivation"
         case .articleCountAggregate: return "article-count-aggregate"
+        case .staleStoreHarness: return "stale-store-harness"
         }
     }
 
@@ -59,6 +67,10 @@ enum PerfPhase: CaseIterable {
             return .milliseconds(10)
         case .appInit, .defaultFeedSetup:
             return .milliseconds(50)
+        case .syncFeedParse:
+            // Low on purpose: parse time has to be readable per feed, apart from network
+            // time, from the log stream alone. A parse this short is not worth a line.
+            return .milliseconds(1)
         default:
             return .milliseconds(250)
         }
@@ -76,7 +88,15 @@ enum PerfPhase: CaseIterable {
 /// await Perf.measureAsync(.syncTotal) { await sync() }
 /// ```
 /// For work whose begin and end are not lexically adjacent, use `begin`/`end`.
-enum Perf {
+///
+/// `nonisolated`, and it has to stay that way. This module builds with
+/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, so an unannotated `Perf` was main-actor
+/// isolated: every call from the `@concurrent` sync pipeline hopped to the main actor, and
+/// `measure`/`measureAsync` ran their *body* there. A signpost wrapped around background
+/// work moved that work onto the main thread. Nonisolated, the synchronous entry points
+/// run on the calling thread and `measureAsync` runs on the caller's executor.
+/// `PerformanceSignpostsTests` pins both.
+nonisolated enum Perf {
     private static let subsystem = "com.today"
 
     static let signposter = OSSignposter(subsystem: subsystem, category: "performance")
@@ -146,6 +166,62 @@ enum Perf {
         let interval = begin(phase, message)
         defer { end(interval) }
         return try await body()
+    }
+
+    // MARK: - Parse intervals
+
+    /// Records which thread a parse body ran on.
+    ///
+    /// The reading is taken *inside* the parser, by the parser, and handed back through
+    /// this box. Reading `Thread.isMainThread` at the call site would say nothing: the
+    /// caller is a `@concurrent` function and is off the main thread whatever the parser
+    /// does, which is exactly how a main-actor parser went unnoticed behind entry-point
+    /// asserts.
+    final class ParseThreadProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ranOnMain: Bool?
+
+        init() {}
+
+        /// Call as the first statement of the parse body.
+        func recordCurrentThread() {
+            let isMain = Thread.isMainThread
+            lock.lock()
+            ranOnMain = isMain
+            lock.unlock()
+        }
+
+        /// `nil` until a parse body has recorded a reading.
+        var ranOnMainThread: Bool? {
+            lock.lock()
+            defer { lock.unlock() }
+            return ranOnMain
+        }
+    }
+
+    /// An in-flight `sync-feed-parse` interval.
+    struct ParseInterval {
+        fileprivate let interval: Interval
+        fileprivate let label: String
+    }
+
+    /// Begin a parse-only interval, so parse time is measurable apart from network time.
+    ///
+    /// Use `beginParse`/`endParse` around the parser call rather than a closure-taking
+    /// wrapper: a closure would change the isolation context the parser is called from,
+    /// and with it the thing being observed.
+    static func beginParse(_ label: String) -> ParseInterval {
+        ParseInterval(interval: begin(.syncFeedParse, label), label: label)
+    }
+
+    /// End a parse interval, recording where the parse body ran as `main=true|false|unknown`.
+    /// Returns the reading so tests can assert on what the interval recorded.
+    @discardableResult
+    static func endParse(_ parse: ParseInterval, probe: ParseThreadProbe) -> Bool? {
+        let ranOnMain = probe.ranOnMainThread
+        let thread = ranOnMain.map { $0 ? "true" : "false" } ?? "unknown"
+        end(parse.interval, "main=\(thread) \(parse.label)")
+        return ranOnMain
     }
 
     // MARK: - Point events

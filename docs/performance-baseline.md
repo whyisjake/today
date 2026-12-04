@@ -360,6 +360,187 @@ Closing the gap requires a `VersionedSchema` plus `SchemaMigrationPlan`. That is
 migration on a shipping app, so it is a deliberate decision rather than a side effect of
 this performance work.
 
+## Catch-up sync on a stale store
+
+Baseline for `docs/plans/2026-12-04-0813-fix-cold-boot-catchup-sync-plan.md`, captured in
+U1 before any fix. Every number here is from the running app, not from a test.
+
+| | |
+|---|---|
+| Device | iPhone 17 simulator, iOS 27.2, on a Mac Studio (macOS 27.2.1, Xcode 27.2) |
+| Build | Debug |
+| Store | 9,651 articles / 34 feeds after the harness: the 14 default feeds, synced from the network, plus 20 seeded `example.invalid` feeds (`-SeedLargeStore`) for volume. Fresh store, so indexed. |
+| Commit | `2353981` plus the U1 working tree |
+| Runs | Three launches with `-SimulateStaleDays 5`. Run 2 was recorded with the Time Profiler template (`xctrace`), which carries the Hangs table. |
+
+**What this is not.** No device was reachable and no copy of a real store exists on this
+machine, so this is a simulator on desktop hardware against 14 real feeds. Treat every
+duration as a floor: the same work is several times slower on a phone. The simulator also
+cannot be jetsammed and does not issue memory warnings, so "no termination" below means
+"none could have been observed", not "none would happen". Scrolling was not driven: there
+is no UI automation in this project. U10 should repeat this on a device.
+
+### Sync parsing runs on the main thread
+
+Confirmed in the app. Every `sync-feed-parse` interval, in all three runs and for all 14
+feeds that returned a body (42 intervals), reported `main=true`. The reading is taken inside the parser's
+own entry point, not at the `@concurrent` call site.
+
+The Time Profiler agrees and shows why: 1,057 of the 1,071 main-thread samples between the
+first and last parse sit under
+
+```
+BackgroundFeedSync.fetchOne → fetchAndParseFeed → fetchWithFallback
+  → RSSParser.parse(data:) → -[NSXMLParser parseData:] → RSSParser.parser(_:didEndElement:…)
+```
+
+The pipeline is `@concurrent`, but `RSSParser`, `JSONFeedParser` and `RedditJSONParser` are
+unannotated and therefore main-actor isolated, so each parser call hops to the main actor.
+The existing `assert(!Thread.isMainThread)` at the top of `syncAllFeeds` could not see
+this: the entry point really is off-main. The compiler does name every one of these hops.
+A clean build lists them as `main actor-isolated … cannot be called from outside of the
+actor` warnings in `BackgroundSyncActor.swift`.
+
+Because the parses queue for one actor, they also run one at a time. Five requests are in
+flight, but only one body is ever being parsed.
+
+| Per feed, run 1 | `sync-feed-parse` |
+|---|---|
+| daringfireball.net | 403 ms |
+| feeds.arstechnica.com | 388 ms (includes queueing behind three other parses) |
+| reddit r/astrophotography | 255 ms (queueing; the body was not valid JSON) |
+| rss.nytimes.com | 255 ms (queueing) |
+| ma.tt | 216 ms |
+| jakespurlock.com | 170 ms |
+| theverge.com | 60 ms |
+| news.ycombinator.com | 29 ms |
+| techcrunch.com | 24 ms |
+| feeds.npr.org | 18 ms |
+| xkcd.com | 4 ms |
+| reddit r/politics, r/TodayRSS, r/itookapicture | under 1 ms (rejected at once) |
+
+An interval begins off-main and ends after the hop back, so it includes time spent waiting
+for the main actor. Intervals that began together and ended in sequence are marked. The
+longest parse that waited for nothing was daringfireball.net: 403 ms in run 1, 418 ms in
+run 2.
+
+| Phase | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| `stale-store-harness` (off-main, finished before `sync-total` began) | 1642 ms, 703 deleted | 881 ms, 143 deleted | 785 ms, 143 deleted |
+| `sync-total` | 2092 ms | 2664 ms | 2037 ms |
+| `sync-fetch-parse` | 1894 ms | 1886 ms | 1839 ms |
+| `sync-insert` | 109 ms | 203 ms | 80 ms |
+| Main-thread time inside the parsers | about 1100 ms (union of intervals) | 1057 ms (sampled) | not measured |
+| Outcome | 10 fetched, 0 not modified, 24 failed | same | same |
+
+Parse work is 56 to 58 % of `sync-fetch-parse`, all of it on the main thread. The 24
+failures are the 20 seeded feeds plus the four Reddit feeds, which answered with a body the
+JSON parser rejected. Zero 304s confirms the harness cleared the cache headers.
+
+Where the parse time goes (run 2, of 1,057 samples): `Texturizer.texturize` 874 (83 %), of
+which `-[NSRegularExpression initWithPattern:options:error:]` 650. The patterns are compiled
+again for every string. `RSSParser.parseDate` is 125, including 46 creating an
+`ISO8601DateFormatter`.
+
+### Main-thread hangs
+
+From the Hangs table of run 2. Trace time, process start at 0.79 s.
+
+| Start | Duration | Type | Main-thread stack |
+|---|---|---|---|
+| 4.56 s | 749 ms | Hang | `CA::Transaction::commit → CA::Layer::prepare_commit → CA::Render::prepare_image → copy_image → create_image_by_rendering → CGContextDrawImage → vImageConvert_AnyToAny`. Launch render of the list. **Excluded** from the figures below: it overlaps the `stale-store-harness` interval, and the rows it draws are the ones the harness is deleting. |
+| 6.96 s | 423 ms | Microhang | `RSSParser.parse(data:)` for daringfireball.net, as above. |
+| 8.20 s | 637 ms | Hang | The same `CA::Render::prepare_image` stack as the first. First render of the caught-up list, starting as `sync-insert` ends. |
+
+- **Longest hang during catch-up: 637 ms**, in Core Animation preparing row images on the
+  main thread at commit. It is not parsing and not SwiftData, and moving the parsers will
+  not remove it. 313 of 359 main-thread samples in that window are under `prepare_image`.
+- **Longest hang attributable to sync: 423 ms**, one feed's parse. Parsing held the main
+  thread for 1,057 ms out of a 1.7 s span, in separate jobs, so input was serviced between
+  feeds but not during one.
+
+### List refreshes against saves
+
+A sync of 10 article-bearing feeds makes 11 saves: one per feed and one for feed health.
+`ATRANSACTION` in the store grew by 14 in run 1, the other 3 being the harness.
+
+| | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| `article-list-derivation` from `sync-insert` begin to 1 s after `sync-total` end | 5 | 7 | 4 |
+| Saves | 11 | 11 | 11 |
+
+Saves already coalesce: the insert phase lasts 80 to 200 ms, so several land inside one
+refresh. The list went 20 → 92 → 110 rows in run 1 and 0 → 20 → 71 → 92 → 110 in run 2. No
+derivation reached the 10 ms log threshold. Between the harness finishing and the first
+insert the list read `today: 0 in window`: the empty screen the plan's cold-boot phase is
+about.
+
+### Memory
+
+`phys_footprint`, sampled with `footprint -p` every 0.15 to 0.5 s.
+
+| | Run 1 | Run 3 |
+|---|---|---|
+| Fetch phase (`sync-fetch-parse`) | 43 to 52 MB | 37 to 51 MB |
+| Peak, first render of the caught-up list (110 rows, no scrolling) | **751 MB** | **732 MB** |
+| Settled afterwards | 297 MB | 295 MB |
+| Peak at launch, rendering the list before the harness emptied it | 70 MB | 668 MB |
+
+The fetch phase is flat. The spike arrives 1 to 1.5 s after the sync finishes, lasts under
+a second, and coincides with the `CA::Render::prepare_image` hang above. A sample taken at
+401 MB on the way up was 176 MB Image IO and 172 MB Malloc Large. The settled 297 MB was
+177 MB CoreAnimation and 67 MB Image IO. The list is holding full-size decoded images for
+about 110 rows, and Core Animation makes a converted copy of each on the main thread.
+
+Footprint while scrolling the caught-up list: **not observed.** Scrolling was not driven.
+
+### Mark All as Read
+
+Not driven through the UI. Timed instead as the same statements `TodayView.markAllAsRead`
+runs (unbounded fetch of `!isRead`, set each, save) on the `mainContext` of a copy of the
+caught-up store, from a throwaway test since removed.
+
+| | |
+|---|---|
+| Unread articles | 7,291 of 9,651 |
+| Fetch | 109 ms |
+| Mutate | 10 ms |
+| Save | 667 ms |
+| **Total, on the main thread** | **786 ms** |
+
+A floor: no `@Query` was observing that context, so the list refresh a real tap triggers is
+not in the figure. Footprint during the operation was not measured.
+
+### Resolver query shape on a pre-index store
+
+The query the window resolver will run: `publishedDate <= now`, the Alt-hidden predicate in
+its explicit-nil form, newest first, `fetchLimit` 1, `[\.feed]` prefetched. Timed through
+SwiftData on two copies of the caught-up store, one with the five `SwiftDataIndexOn…`
+indexes dropped to stand in for a store created before the `#Index` work. Opening that copy
+did not recreate them.
+
+| Store | First fetch | Next six |
+|---|---|---|
+| Indexed | 6.6 ms | 0.23 to 0.42 ms |
+| Pre-index (9,651 articles) | 7.1 ms | 4.4 to 5.2 ms |
+
+Under the 50 ms bar by a factor of ten, so the resolver may run on the main context. The
+scan is linear in store size, so re-check if a store several times larger turns up.
+
+### Termination
+
+**Not observed.** The app was still running after each of the three runs and no crash
+report was written. See the caveat at the top: the simulator enforces no memory limit.
+
+### Gate outcomes
+
+| Unit | Gate | Outcome |
+|---|---|---|
+| U4, per-item parse overhead | One feed's parse at 500 ms or more on device, or parse time a quarter or more of `sync-fetch-parse` | **Met**, on the second arm: 56 to 58 %. The first arm is unmeasured (no device); the worst feed is 403 to 418 ms on a simulator. |
+| U11, residual main-thread hangs | U10 records a hang of 500 ms or more during sync, or a watchdog termination | **Decided at U10.** Recorded for it: the 637 ms `CA::Render::prepare_image` hang is outside the parsers and will still be there after U2 unless U12 removes it. |
+| U12, thumbnail and fetch-phase memory | A jetsam termination or memory warning, or footprint rising with rows scrolled and never levelling off | **Not met in U1, and not testable here.** None of the three triggers can fire on a simulator with no scrolling driven. The evidence short of the gate is strong: a 732 to 751 MB transient and a 637 ms hang, both from row images, with no scrolling at all. Re-evaluate at U10 on a device. |
+| U13, bounded Mark All as Read | Blocks the main thread for 500 ms or more on the caught-up store, or a termination tied to it | **Met.** 786 ms on the main thread for 7,291 unread, as a floor. |
+
 ## Harness
 
 Seed a store (idempotent — safe to leave the flag on for later runs):
@@ -386,6 +567,19 @@ look empty while the app still reads a recent date.
 xcrun simctl spawn <device> defaults write jakespurlock.Today \
   com.today.lastGlobalSyncDate -date "2020-01-01 00:00:00 +0000"
 ```
+
+Reproduce "days away, then a full catch-up" (DEBUG builds). Deletes every article
+published in the last N days, clears every feed's `httpEtag` and `httpLastModified`, and
+removes the sync date, off the main thread and before the launch sync starts. Idempotent,
+and it needs no host-side defaults edit:
+
+```
+xcrun simctl launch <device> jakespurlock.Today -SimulateStaleDays 5
+```
+
+Add `--signpost` to the `log stream` command above to see every interval's begin and end,
+not only those over their log threshold. `sync-feed-parse` ends with `main=true|false` and
+the feed URL: where the parse body ran, read inside the parser.
 
 Inspect the store directly:
 

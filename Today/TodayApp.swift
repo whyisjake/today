@@ -81,7 +81,8 @@ struct TodayApp: App {
         #endif
 
         // Debug: delete all articles and reset sync state so the next launch behaves like a cold start.
-        // Activate via the "-ResetArticlesOnLaunch" launch argument (see the "Today (Cold Launch)" scheme).
+        // Activate via the "-ResetArticlesOnLaunch" launch argument, passed to
+        // `xcrun simctl launch` or added to a scheme's Run arguments. No shared scheme sets it.
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-ResetArticlesOnLaunch") {
             resetArticlesForTesting()
@@ -104,6 +105,15 @@ struct TodayApp: App {
             UserDefaults.standard.removeObject(forKey: "com.today.lastGlobalSyncDate")
             print("🔁 [Debug] Cleared sync date — this launch will sync")
         }
+
+        // Reproduce "days away, then a full catch-up": delete the last N days of articles,
+        // clear every feed's cache headers and the sync date, then let the launch sync run.
+        // Usage: -SimulateStaleDays 5
+        //
+        // Unlike the three above this does not run synchronously here. The deletion runs on
+        // a background context under its own signpost, so its cost stays out of the launch
+        // figures, and `checkAndSyncIfNeeded` waits for it before starting the sync.
+        StaleStoreHarness.launchRun = StaleStoreHarness.startIfRequested(container: sharedModelContainer)
         #endif
     }
 
@@ -283,10 +293,21 @@ struct TodayApp: App {
 
     @MainActor
     private func checkAndSyncIfNeeded() {
+        #if DEBUG
+        // A pending stale-store run clears the sync date itself, but may not have got there
+        // yet, so it counts as "needs sync" on its own.
+        let staleStoreRun = StaleStoreHarness.launchRun
+        guard staleStoreRun != nil || FeedManager.needsSync() else { return }
+        #else
         guard FeedManager.needsSync() else { return }
+        #endif
 
         // Delay sync to let first frame and @Query fetches complete before network work begins
         Task.detached(priority: .utility) {
+            #if DEBUG
+            // The harness must have finished before the sync reads the feeds' cache headers.
+            _ = await staleStoreRun?.value
+            #endif
             try? await Task.sleep(for: .milliseconds(1500))
             await BackgroundSyncManager.shared.triggerManualSync()
         }
@@ -442,6 +463,119 @@ struct TodayApp: App {
     }
     #endif
 }
+
+// MARK: - Stale-store harness
+
+#if DEBUG
+/// Makes "days away, then a full catch-up" reproducible from a launch argument alone.
+///
+/// Deletes every article published in the last N days, clears every feed's conditional-GET
+/// headers, and removes the sync date. Deleting is chosen over shifting dates back: shifted
+/// articles keep their GUIDs, so the sync would drop the feeds' current items as duplicates
+/// and the catch-up would insert almost nothing. With the rows gone, real feeds deliver them
+/// again with their real dates.
+///
+/// Idempotent by construction — a second run finds nothing newer than the cutoff — and
+/// needs no host-side defaults edit. Works on a seeded store or a copy of a real one.
+nonisolated enum StaleStoreHarness {
+    static let argument = "-SimulateStaleDays"
+    static let defaultDays = 5
+
+    /// Articles deleted per save, to keep peak memory bounded on a large store.
+    static let batchSize = 500
+
+    struct Outcome: Sendable, Equatable {
+        let days: Int
+        let deletedArticles: Int
+        let clearedFeeds: Int
+        /// Read inside the work, not at the call site.
+        let ranOnMainThread: Bool
+    }
+
+    /// The run started by this launch, if the argument was passed. The launch sync awaits it.
+    @MainActor static var launchRun: Task<Outcome, Never>?
+
+    /// The day count, or nil when the argument is absent. The value is read the way
+    /// `seedLargeStoreForTesting` reads `SeedFeedCount`: `-SimulateStaleDays 5` lands in the
+    /// argument domain of `UserDefaults`.
+    static func requestedDays(
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        defaults: UserDefaults = .standard
+    ) -> Int? {
+        guard arguments.contains(argument) else { return nil }
+        let days = defaults.integer(forKey: String(argument.dropFirst()))
+        return days > 0 ? days : defaultDays
+    }
+
+    /// Start the harness off the main thread if the argument was passed. Returns at once.
+    static func startIfRequested(
+        container: ModelContainer,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        defaults: UserDefaults = .standard
+    ) -> Task<Outcome, Never>? {
+        guard let days = requestedDays(arguments: arguments, defaults: defaults) else { return nil }
+        return Task.detached(priority: .userInitiated) {
+            await run(days: days, container: container, defaults: defaults)
+        }
+    }
+
+    /// Synchronous so the reading is not taken through an async-unavailable API.
+    private static func currentThreadIsMain() -> Bool { Thread.isMainThread }
+
+    /// Do the work. `@concurrent`, with the usual guard: under this module's build settings
+    /// an annotation that looks right and does nothing is the failure mode.
+    @concurrent static func run(
+        days: Int,
+        container: ModelContainer,
+        defaults: UserDefaults = .standard,
+        now: Date = .now
+    ) async -> Outcome {
+        let ranOnMainThread = currentThreadIsMain()
+        assert(!ranOnMainThread, "the stale-store harness must not run on the main thread")
+        let interval = Perf.begin(.staleStoreHarness, "\(days) days")
+
+        // First, so a launch sync gated on needsSync() cannot be skipped by a recent date.
+        defaults.removeObject(forKey: "com.today.lastGlobalSyncDate")
+
+        let context = ModelContext(container)
+
+        // Bounded: a predicate and a fetch limit, drained in batches. `marginDays: 0` makes
+        // the lower bound exactly `now - days`.
+        let descriptor = await ArticleQuery.rollingWindowDescriptor(
+            daysBack: days, marginDays: 0, limit: batchSize, now: now
+        )
+        var deleted = 0
+        while let batch = try? context.fetch(descriptor), !batch.isEmpty {
+            for article in batch { context.delete(article) }
+            do {
+                try context.save()
+            } catch {
+                Perf.logError("🕰️ [Debug] Stale-store harness save failed: \(error.localizedDescription)")
+                break
+            }
+            deleted += batch.count
+        }
+
+        // Without this every feed answers 304 and the catch-up parses nothing.
+        let feeds = (try? context.fetch(FetchDescriptor<Feed>())) ?? []
+        for feed in feeds {
+            feed.httpEtag = nil
+            feed.httpLastModified = nil
+        }
+        try? context.save()
+
+        let outcome = Outcome(
+            days: days,
+            deletedArticles: deleted,
+            clearedFeeds: feeds.count,
+            ranOnMainThread: ranOnMainThread
+        )
+        Perf.end(interval, "deleted \(deleted) articles, cleared \(feeds.count) feeds")
+        Perf.log("🕰️ [Debug] Stale-store harness: \(days) days, deleted \(deleted) articles, cleared headers on \(feeds.count) feeds, main=\(ranOnMainThread)")
+        return outcome
+    }
+}
+#endif
 
 // MARK: - Default Feed Setup
 

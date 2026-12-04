@@ -8,6 +8,11 @@
 import Foundation
 
 class RSSParser: NSObject, XMLParserDelegate {
+    /// Where the last parse body ran. Written by the parse entry point, read by the sync
+    /// pipeline's `sync-feed-parse` interval. `nonisolated` so the pipeline can read it
+    /// without a hop of its own.
+    nonisolated let parseThreadProbe = Perf.ParseThreadProbe()
+
     private var currentElement = ""
     private var currentTitle = ""
     private var currentLink = ""
@@ -60,6 +65,7 @@ class RSSParser: NSObject, XMLParserDelegate {
     }
 
     func parse(data: Data) -> Bool {
+        parseThreadProbe.recordCurrentThread()
         let parser = XMLParser(data: data)
         parser.delegate = self
         let success = parser.parse()

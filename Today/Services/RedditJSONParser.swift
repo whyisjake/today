@@ -37,8 +37,14 @@ struct RedditComment: Identifiable {
 
 class RedditJSONParser {
 
+    /// Where the last parse body ran. Written by the parse entry point, read by the sync
+    /// pipeline's `sync-feed-parse` interval. `nonisolated` so the pipeline can read it
+    /// without a hop of its own.
+    nonisolated let parseThreadProbe = Perf.ParseThreadProbe()
+
     /// Parse a subreddit JSON feed (list of posts)
     func parseSubredditFeed(data: Data) throws -> (feedTitle: String, feedDescription: String, articles: [ParsedRedditPost]) {
+        parseThreadProbe.recordCurrentThread()
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let data = json["data"] as? [String: Any],
               let children = data["children"] as? [[String: Any]] else {

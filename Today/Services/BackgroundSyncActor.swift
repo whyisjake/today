@@ -286,6 +286,11 @@ enum BackgroundFeedSync {
         }
 
         let parser = RedditJSONParser()
+        // Parse-only interval. The parser call below is deliberately left as a plain
+        // statement: wrapping it in a closure would change the isolation it is called
+        // from, and the thread it runs on is what this interval is here to report.
+        let parseInterval = Perf.beginParse(url)
+        defer { Perf.endParse(parseInterval, probe: parser.parseThreadProbe) }
         let (_, _, redditPosts) = try parser.parseSubredditFeed(data: data)
         return FetchParseResult(
             articles: redditPosts.map { $0.toArticle() },
@@ -327,6 +332,8 @@ enum BackgroundFeedSync {
         }
 
         let parser = JSONFeedParser()
+        let parseInterval = Perf.beginParse(url)
+        defer { Perf.endParse(parseInterval, probe: parser.parseThreadProbe) }
         guard try parser.parse(data: data) else { throw SyncError.parsingFailed }
 
         return FetchParseResult(
@@ -370,7 +377,10 @@ enum BackgroundFeedSync {
 
         // Try RSS parser first
         let rssParser = RSSParser()
-        if rssParser.parse(data: data) && !rssParser.articles.isEmpty {
+        let rssInterval = Perf.beginParse(url)
+        let rssParsed = rssParser.parse(data: data)
+        Perf.endParse(rssInterval, probe: rssParser.parseThreadProbe)
+        if rssParsed && !rssParser.articles.isEmpty {
             return FetchParseResult(
                 articles: rssParser.articles,
                 wasModified: true,
@@ -382,7 +392,10 @@ enum BackgroundFeedSync {
 
         // Fallback to JSON Feed parser
         let jsonParser = JSONFeedParser()
-        if let parsed = try? jsonParser.parse(data: data), parsed {
+        let jsonInterval = Perf.beginParse(url)
+        let jsonParsed = try? jsonParser.parse(data: data)
+        Perf.endParse(jsonInterval, probe: jsonParser.parseThreadProbe)
+        if let parsed = jsonParsed, parsed {
             return FetchParseResult(
                 articles: jsonParser.articles,
                 wasModified: true,

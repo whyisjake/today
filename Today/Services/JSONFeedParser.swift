@@ -13,6 +13,11 @@ import Foundation
 /// Inherits from NSObject for proper memory management with String/NSString bridging
 class JSONFeedParser: NSObject {
 
+    /// Where the last parse body ran. Written by the parse entry point, read by the sync
+    /// pipeline's `sync-feed-parse` interval. `nonisolated` so the pipeline can read it
+    /// without a hop of its own.
+    nonisolated let parseThreadProbe = Perf.ParseThreadProbe()
+
     private(set) var articles: [RSSParser.ParsedArticle] = []
     private(set) var feedTitle = ""
     private(set) var feedDescription = ""
@@ -20,6 +25,7 @@ class JSONFeedParser: NSObject {
     /// Parse JSON Feed data
     /// Supports both JSON Feed 1.0 and 1.1
     func parse(data: Data) throws -> Bool {
+        parseThreadProbe.recordCurrentThread()
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
