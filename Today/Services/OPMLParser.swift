@@ -4,9 +4,12 @@ import Foundation
 
 /// Reusable OPML parser extracted from FeedListView.
 /// Used by both OPML import and OPML subscription features.
-class OPMLParser {
+///
+/// `nonisolated` at type level so `OPMLSubscriptionManager.fetchAndParse` parses on its own
+/// thread instead of hopping to the main actor. See the note on `RSSParser`.
+nonisolated class OPMLParser {
 
-    struct ParsedFeed: Sendable, Equatable {
+    nonisolated struct ParsedFeed: Sendable, Equatable {
         let url: String
         let title: String
         let category: String
@@ -17,6 +20,7 @@ class OPMLParser {
 
     /// Parse OPML content from a string and return the list of feeds.
     func parse(_ opmlContent: String) throws -> [ParsedFeed] {
+        SyncIsolation.assertOffMainDuringSync(.opmlParser)
         print("🔍 OPML Parser: Starting XML parsing...")
         print("🔍 OPML Parser: Input length: \(opmlContent.count) characters")
 
@@ -32,6 +36,7 @@ class OPMLParser {
 
     /// Parse OPML content from raw data and return the list of feeds.
     func parse(data: Data) throws -> [ParsedFeed] {
+        SyncIsolation.assertOffMainDuringSync(.opmlParser)
         let content = String(data: data, encoding: .utf8) ?? ""
         let cleanedContent = cleanOPMLContent(content)
 
@@ -346,7 +351,7 @@ class OPMLParser {
 
 // MARK: - OPML Parser Delegate
 
-class OPMLParserDelegate: NSObject, XMLParserDelegate {
+nonisolated class OPMLParserDelegate: NSObject, XMLParserDelegate {
     var feeds: [(url: String, title: String, category: String)] = []
     var opmlTitle: String?
     var parseError: Error?

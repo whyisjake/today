@@ -7,10 +7,15 @@
 //
 
 import Foundation
+import os
 import SwiftData
 
 /// Parsed feed data ready for insertion
-struct ParsedFeedData: Sendable {
+///
+/// The value types in this file are `nonisolated`: the pipeline that builds and reads them
+/// is, and under the module's main-actor default their initialisers and computed properties
+/// would otherwise be main-actor isolated.
+nonisolated struct ParsedFeedData: Sendable {
     let feedID: PersistentIdentifier
     let articles: [RSSParser.ParsedArticle]
     let wasModified: Bool
@@ -23,7 +28,7 @@ struct ParsedFeedData: Sendable {
 ///
 /// A struct rather than a labelled tuple so it can be handed to a task group task without
 /// destructuring it at every call site.
-struct FeedFetchRequest: Sendable {
+nonisolated struct FeedFetchRequest: Sendable {
     let id: PersistentIdentifier
     let url: String
     let lastModified: String?
@@ -31,14 +36,14 @@ struct FeedFetchRequest: Sendable {
 }
 
 /// A feed whose fetch or parse failed. `Error` so it can ride in a `Result`.
-struct FeedFailure: Sendable, Error {
+nonisolated struct FeedFailure: Sendable, Error {
     let id: PersistentIdentifier
     let message: String
 }
 
 /// Everything the fetch phase learned. Failures are carried rather than dropped so the sync
 /// can tell "nothing changed" apart from "nothing worked".
-struct FetchPhaseResults: Sendable {
+nonisolated struct FetchPhaseResults: Sendable {
     var parsed: [ParsedFeedData] = []
     var failures: [FeedFailure] = []
 
@@ -46,9 +51,74 @@ struct FetchPhaseResults: Sendable {
     var hadAnySuccess: Bool { !parsed.isEmpty }
 }
 
+/// Marks a task as part of the sync pipeline, and guards the work that must stay off-main
+/// while it is.
+///
+/// The parsers and `Texturizer` are legitimately called from the main actor too
+/// (`FeedManager.addFeed`, OPML import in `FeedListView`, `RedditPostView`), so they cannot
+/// assert `!Thread.isMainThread` unconditionally. Instead the pipeline sets this task-local
+/// for its duration and each guarded entry asserts only while it is set. A task-local follows
+/// the task across an actor hop, so if a parser is ever made main-actor again the assertion
+/// fires on the main thread, inside the parse — the one place the entry-point asserts in
+/// `syncAllFeeds` and `insertArticlesInChunks` cannot see.
+nonisolated enum SyncIsolation {
+    /// True for the duration of `BackgroundFeedSync.syncAllFeeds` and
+    /// `OPMLSubscriptionManager.fetchAndParse`, including their child tasks.
+    @TaskLocal static var isSyncPipeline = false
+
+    /// The entries that carry the guard.
+    enum Site: String, CaseIterable, Sendable {
+        case rssParser = "RSSParser.parse"
+        case jsonFeedParser = "JSONFeedParser.parse"
+        case redditParser = "RedditJSONParser.parse"
+        case opmlParser = "OPMLParser.parse"
+        case texturizer = "Texturizer.texturize"
+    }
+
+    /// The condition the guard traps on, as a value, so it can be tested without trapping.
+    static func isViolation(onMainThread: Bool = Thread.isMainThread) -> Bool {
+        isSyncPipeline && onMainThread
+    }
+
+    /// Call as the first statement of a guarded entry. A no-op outside DEBUG and outside
+    /// the sync pipeline.
+    static func assertOffMainDuringSync(_ site: Site) {
+        #if DEBUG
+        guard isSyncPipeline else { return }
+        guardedEntries.increment(site)
+        assert(!isViolation(), "\(site.rawValue) ran on the main thread during a sync")
+        #endif
+    }
+
+    #if DEBUG
+    /// How many times each guarded entry has run with the marker set.
+    ///
+    /// Exists so a test can tell that the pipeline really does set the marker. Without it,
+    /// deleting the `withValue` in `syncAllFeeds` would leave every assertion above in place
+    /// and switched off — an annotation that looks right and does nothing.
+    static let guardedEntries = GuardedEntryCounter()
+
+    final class GuardedEntryCounter: Sendable {
+        private let counts = OSAllocatedUnfairLock<[Site: Int]>(initialState: [:])
+
+        fileprivate func increment(_ site: Site) {
+            counts.withLock { $0[site, default: 0] += 1 }
+        }
+
+        func count(_ site: Site) -> Int {
+            counts.withLock { $0[site, default: 0] }
+        }
+    }
+    #endif
+}
+
 /// Service for background feed syncing
 /// Both parsing and database insertion run off the main thread
-enum BackgroundFeedSync {
+///
+/// `nonisolated` at type level so a member added without an annotation does not land on the
+/// main actor by default — `maxConcurrentRequests` did. The async entry points still need
+/// `@concurrent` each: `nonisolated` alone would run them on the caller's executor.
+nonisolated enum BackgroundFeedSync {
 
     /// Sync all active feeds
     /// - Parsing and insertion both happen on background threads via a background ModelContext
@@ -67,6 +137,18 @@ enum BackgroundFeedSync {
         // reintroducing a main-thread stall during every sync.
         assert(!Thread.isMainThread, "syncAllFeeds must not run on the main thread")
         #endif
+        // Mark everything below, child tasks included, as sync work. The parsers and
+        // Texturizer assert against this marker from inside the parse.
+        await SyncIsolation.$isSyncPipeline.withValue(true) {
+            await runSync(container: container, session: session)
+        }
+    }
+
+    /// The body of `syncAllFeeds`, run with the sync marker set.
+    @concurrent nonisolated private static func runSync(
+        container: ModelContainer,
+        session: URLSession
+    ) async {
         let syncStartTime = Date()
         let syncInterval = Perf.begin(.syncTotal)
         defer { Perf.end(syncInterval) }
@@ -105,12 +187,12 @@ enum BackgroundFeedSync {
 
             // PHASE 2: Insert articles using a background ModelContext
             await Perf.measureAsync(.syncInsert) {
-                await insertArticlesInChunks(parsedResults: parsedResults.parsed, container: container)
+                await insertArticlesInChunks(
+                    parsedResults: parsedResults.parsed,
+                    failures: parsedResults.failures,
+                    container: container
+                )
             }
-
-            // Record per-feed health so a persistently broken feed is diagnosable rather than
-            // just missing from the results.
-            await recordFeedHealth(results: parsedResults, container: container)
 
             // Only claim a successful sync if at least one feed actually responded.
             //
@@ -118,7 +200,7 @@ enum BackgroundFeedSync {
             // total failure meant the app refused to retry for two hours precisely when it
             // most needed to — offline at launch, or a DNS blip, and the feeds stay stale.
             if parsedResults.hadAnySuccess {
-                UserDefaults.standard.set(syncStartTime, forKey: "com.today.lastGlobalSyncDate")
+                UserDefaults.standard.set(syncStartTime, forKey: FeedManager.lastGlobalSyncKey)
                 let duration = Date().timeIntervalSince(syncStartTime)
                 Perf.log("✅ [Sync] Completed in \(String(format: "%.1f", duration))s")
             } else {
@@ -133,6 +215,14 @@ enum BackgroundFeedSync {
 
     /// Maximum feed requests in flight at once.
     static let maxConcurrentRequests = 5
+
+    /// How many article-bearing feeds are inserted before their changes are saved.
+    ///
+    /// Each save refreshes every `@Query` on the main context, so saving per feed makes a
+    /// catch-up refresh the list once per feed. One save for the whole sync is the other
+    /// extreme: a single large invalidation, and a failure part-way loses every feed's
+    /// work. Five keeps a flush well short of a whole sync.
+    static let articleFeedsPerSave = 5
 
     /// Fetch and parse every feed off the main thread, keeping a fixed number in flight.
     ///
@@ -216,18 +306,37 @@ enum BackgroundFeedSync {
             // Not a feed problem — do not record it against the feed's health.
             return nil
         } catch {
-            // Per-feed failure boundary: one bad feed must never abort the sync.
+            // Per-feed failure boundary: one bad feed must never abort the sync. Logged per
+            // feed: the summary line's failure count alone does not say which or why.
+            Perf.logError("❌ [Sync] \(request.url): \(error.localizedDescription)")
             return .failure(FeedFailure(id: request.id, message: error.localizedDescription))
         }
     }
 
     /// Result of fetching and parsing a feed with conditional GET support
-    private struct FetchParseResult {
+    nonisolated private struct FetchParseResult {
         let articles: [RSSParser.ParsedArticle]
         let wasModified: Bool
         let lastModified: String?
         let etag: String?
         let finalURL: URL?
+    }
+
+    /// Reddit refuses requests without a descriptive User-Agent, for its `.rss` feeds as much
+    /// as its `.json` ones.
+    static let redditUserAgent = "ios:com.today.app:v1.0 (by /u/TodayApp)"
+
+    nonisolated static func isRedditURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "reddit.com" || host.hasSuffix(".reddit.com")
+    }
+
+    /// Throws for an HTTP error status. Without this an error page went to the parsers and
+    /// was reported as "Failed to parse feed": Reddit's 429s and 403s, and its 404, which is
+    /// a well-formed Atom feed titled "Not Found" with no entries.
+    nonisolated private static func requireSuccess(_ response: ConditionalHTTPResponse) throws {
+        guard let code = response.statusCode, code != 304 else { return }
+        guard (200..<300).contains(code) else { throw SyncError.httpStatus(code) }
     }
 
     /// Fetch and parse a single feed with conditional GET (runs on background thread)
@@ -269,9 +378,10 @@ enum BackgroundFeedSync {
             url: feedURL,
             lastModified: lastModified,
             etag: etag,
-            additionalHeaders: ["User-Agent": "ios:com.today.app:v1.0 (by /u/TodayApp)"],
+            additionalHeaders: ["User-Agent": redditUserAgent],
             session: session
         )
+        try requireSuccess(response)
         try Task.checkCancellation()
 
         // Handle 304 Not Modified
@@ -286,6 +396,11 @@ enum BackgroundFeedSync {
         }
 
         let parser = RedditJSONParser()
+        // Parse-only interval. The parser call below is deliberately left as a plain
+        // statement: wrapping it in a closure would change the isolation it is called
+        // from, and the thread it runs on is what this interval is here to report.
+        let parseInterval = Perf.beginParse(url)
+        defer { Perf.endParse(parseInterval, probe: parser.parseThreadProbe) }
         let (_, _, redditPosts) = try parser.parseSubredditFeed(data: data)
         return FetchParseResult(
             articles: redditPosts.map { $0.toArticle() },
@@ -312,6 +427,7 @@ enum BackgroundFeedSync {
             etag: etag,
             session: session
         )
+        try requireSuccess(response)
         // Parsing is the expensive part; skip it if the sync was cancelled mid-flight.
         try Task.checkCancellation()
 
@@ -327,6 +443,8 @@ enum BackgroundFeedSync {
         }
 
         let parser = JSONFeedParser()
+        let parseInterval = Perf.beginParse(url)
+        defer { Perf.endParse(parseInterval, probe: parser.parseThreadProbe) }
         guard try parser.parse(data: data) else { throw SyncError.parsingFailed }
 
         return FetchParseResult(
@@ -352,8 +470,10 @@ enum BackgroundFeedSync {
             url: feedURL,
             lastModified: lastModified,
             etag: etag,
+            additionalHeaders: isRedditURL(feedURL) ? ["User-Agent": redditUserAgent] : [:],
             session: session
         )
+        try requireSuccess(response)
         // Parsing is the expensive part; skip it if the sync was cancelled mid-flight.
         try Task.checkCancellation()
 
@@ -370,7 +490,10 @@ enum BackgroundFeedSync {
 
         // Try RSS parser first
         let rssParser = RSSParser()
-        if rssParser.parse(data: data) && !rssParser.articles.isEmpty {
+        let rssInterval = Perf.beginParse(url)
+        let rssParsed = rssParser.parse(data: data)
+        Perf.endParse(rssInterval, probe: rssParser.parseThreadProbe)
+        if rssParsed && !rssParser.articles.isEmpty {
             return FetchParseResult(
                 articles: rssParser.articles,
                 wasModified: true,
@@ -382,7 +505,10 @@ enum BackgroundFeedSync {
 
         // Fallback to JSON Feed parser
         let jsonParser = JSONFeedParser()
-        if let parsed = try? jsonParser.parse(data: data), parsed {
+        let jsonInterval = Perf.beginParse(url)
+        let jsonParsed = try? jsonParser.parse(data: data)
+        Perf.endParse(jsonInterval, probe: jsonParser.parseThreadProbe)
+        if let parsed = jsonParsed, parsed {
             return FetchParseResult(
                 articles: jsonParser.articles,
                 wasModified: true,
@@ -398,18 +524,39 @@ enum BackgroundFeedSync {
     /// Insert articles using a background ModelContext — does not touch the main actor
     /// Not private: SyncOutcomeTests drives this directly to exercise the deleted-feed path,
     /// which cannot be produced through the normal sync entry point.
-    @concurrent nonisolated static func insertArticlesInChunks(parsedResults: [ParsedFeedData], container: ModelContainer) async {
+    ///
+    /// Saves are batched. Article-bearing feeds are flushed every `articleFeedsPerSave`
+    /// feeds. Feeds that produced no new article (a 304, or a body with nothing new) do not
+    /// count towards a batch and ride along with the next flush. Whatever is left, plus feed
+    /// health for `failures`, goes in one final save, which also runs on cancellation.
+    ///
+    /// - Parameters:
+    ///   - failures: feeds whose fetch failed. Recorded here rather than in a pass of their
+    ///     own so feed health does not cost a save.
+    ///   - afterEachFeed: called with the number of feeds processed so far. Tests use it to
+    ///     cancel at an exact point.
+    @discardableResult @concurrent nonisolated static func insertArticlesInChunks(
+        parsedResults: [ParsedFeedData],
+        failures: [FeedFailure] = [],
+        container: ModelContainer,
+        afterEachFeed: (@Sendable (Int) -> Void)? = nil
+    ) async -> InsertionSummary {
         #if DEBUG
         assert(!Thread.isMainThread, "insertArticlesInChunks must not run on the main thread")
         #endif
         // Background context: all writes stay off the main thread.
         // SwiftData notifies @Query observers automatically on save.
         let context = ModelContext(container)
+        var summary = InsertionSummary()
+        // Article-bearing feeds inserted since the last save.
+        var unsavedArticleFeeds = 0
 
-        for feedData in parsedResults {
+        for (index, feedData) in parsedResults.enumerated() {
+            defer { afterEachFeed?(index + 1) }
+
             // Stop between feeds rather than mid-feed, so no feed is left half-updated.
             if Task.isCancelled {
-                Perf.log("↩️ [Sync] Insertion cancelled; earlier feeds already saved")
+                Perf.log("↩️ [Sync] Insertion cancelled; saving the feeds already processed")
                 break
             }
 
@@ -439,10 +586,10 @@ enum BackgroundFeedSync {
             feed.lastSyncError = nil
             feed.consecutiveSyncFailureCount = 0
 
-            // If feed wasn't modified, just update lastFetched and move on
+            // If feed wasn't modified, just update lastFetched and move on. Not saved here:
+            // nothing a list shows has changed, so it waits for the next flush.
             if !feedData.wasModified {
                 feed.lastFetched = Date()
-                Self.save(context, label: "304 for \(feed.url)")
                 continue
             }
 
@@ -501,11 +648,39 @@ enum BackgroundFeedSync {
 
             feed.lastFetched = Date()
 
-            // Save per feed rather than once at the end. A single terminal save produced one
-            // large @Query invalidation — the visible mid-sync stall — and meant a failure
-            // part-way through discarded every feed's work.
-            Self.save(context, label: feed.url)
+            summary.insertedArticleCount += newArticles.count
+            guard !newArticles.isEmpty else { continue }
+
+            // Flush every few article-bearing feeds: not per feed, which refreshed the list
+            // once per feed, and not once at the end, which is one large @Query invalidation
+            // and loses every feed's work if it fails. A failed flush is logged and the loop
+            // carries on, so its changes stay pending and go out with the next one.
+            unsavedArticleFeeds += 1
+            if unsavedArticleFeeds >= Self.articleFeedsPerSave {
+                Self.save(context, label: "batch ending at \(feed.url)")
+                summary.saveCount += 1
+                unsavedArticleFeeds = 0
+            }
         }
+
+        // Feed health joins the final flush. Recorded on cancellation too: the failures
+        // happened whether or not the insertion ran to the end.
+        recordFeedHealth(failures: failures, in: context)
+
+        // The final flush: the last partial batch, every feed that had nothing new, and feed
+        // health. Reached on cancellation as well, so the feeds processed before it are kept.
+        if context.hasChanges {
+            Self.save(context, label: "final flush")
+            summary.saveCount += 1
+        }
+        return summary
+    }
+
+    /// What one insertion pass did. Returned so the save cadence can be tested: each save
+    /// is one refresh of every `@Query` on the main context.
+    nonisolated struct InsertionSummary: Sendable, Equatable {
+        var saveCount = 0
+        var insertedArticleCount = 0
     }
 
     /// Save, logging rather than throwing: one feed's save failure must not abort the rest.
@@ -517,15 +692,10 @@ enum BackgroundFeedSync {
         }
     }
 
-    /// Record per-feed sync health: clear it on success, accumulate it on failure.
-    @concurrent nonisolated private static func recordFeedHealth(
-        results: FetchPhaseResults,
-        container: ModelContainer
-    ) async {
-        guard !results.failures.isEmpty else { return }
-        let context = ModelContext(container)
-
-        for failure in results.failures {
+    /// Record per-feed sync health for the feeds that failed. Success is cleared where the
+    /// feed's results are applied. Does not save: the caller's final flush does.
+    private static func recordFeedHealth(failures: [FeedFailure], in context: ModelContext) {
+        for failure in failures {
             let feedID = failure.id
             let matches = (try? context.fetch(FetchDescriptor<Feed>(
                 predicate: #Predicate<Feed> { $0.persistentModelID == feedID }
@@ -535,18 +705,18 @@ enum BackgroundFeedSync {
             feed.lastSyncError = failure.message
             feed.consecutiveSyncFailureCount = (feed.consecutiveSyncFailureCount ?? 0) + 1
         }
-
-        save(context, label: "feed health")
     }
 
-    enum SyncError: LocalizedError {
+    nonisolated enum SyncError: LocalizedError {
         case invalidURL
         case parsingFailed
+        case httpStatus(Int)
 
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "Invalid feed URL"
             case .parsingFailed: return "Failed to parse feed"
+            case .httpStatus(let code): return "HTTP \(code)"
             }
         }
     }

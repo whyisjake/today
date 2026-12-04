@@ -30,6 +30,27 @@ class BackgroundSyncManager: ObservableObject {
     /// Always read and written on the main actor to avoid data races.
     @MainActor @Published var isSyncInProgress = false
 
+    /// Callers of `syncAndWait()` parked until the current sync releases the flag.
+    private var syncWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// True between `syncAndWait()` spawning a sync task and that task starting to run.
+    private var isSyncStartScheduled = false
+
+    /// The launch or activation sync that has been scheduled and has not yet finished.
+    /// Readable so tests can wait out the one the test host's own launch schedules.
+    private(set) var pendingStaleSync: Task<Void, Never>?
+
+    /// Whether `syncIfStale` has been called in this process. Only the first call is a cold
+    /// launch and carries the launch delay. Internal so tests can put the singleton into
+    /// either state.
+    var hasHandledFirstActivation = false
+
+    /// The feed stage of a sync. A property so `BackgroundSyncManagerTests` can hold a sync
+    /// open, or cancel one mid-flight, without touching the network.
+    var feedSync: @Sendable (ModelContainer) async -> Void = { container in
+        await BackgroundFeedSync.syncAllFeeds(container: container)
+    }
+
     private init() {}
 
     // MARK: - iOS Background Tasks
@@ -130,7 +151,16 @@ class BackgroundSyncManager: ObservableObject {
         // modelContainer is assigned — never runs and the container is genuinely nil. The
         // flag then stayed set for the life of the process and silently disabled every
         // later sync, background and manual alike, while the BGTask still reported success.
-        defer { isSyncInProgress = false }
+        //
+        // The same release wakes everyone parked in `syncAndWait()`, so a sync that is
+        // cancelled or returns early cannot leave a pull-to-refresh suspended. The flag is
+        // cleared first: a waiter resumes to find the sync over.
+        defer {
+            isSyncInProgress = false
+            let waiters = syncWaiters
+            syncWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
 
         guard let container = modelContainer else {
             print("⚠️ Background sync skipped: no ModelContainer (background launch before the UI existed)")
@@ -138,7 +168,7 @@ class BackgroundSyncManager: ObservableObject {
         }
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
-        await BackgroundFeedSync.syncAllFeeds(container: container)
+        await feedSync(container)
 
         // The OPML managers stay main-actor because they own @Published state and
         // mainContext, but their expensive stages no longer run there: fetch, XML parse,
@@ -158,12 +188,90 @@ class BackgroundSyncManager: ObservableObject {
         await opmlManager.syncAllSubscriptions()
     }
 
-    /// Manually trigger a sync (useful for testing and launch sync)
+    /// Start a sync without waiting for it. Use `syncAndWait()` when the caller needs to know
+    /// it has finished.
     /// Note: This is safe to call multiple times - isSyncInProgress guard in performBackgroundSync prevents overlaps
     func triggerManualSync() {
         Task {
             await self.performBackgroundSync()
         }
+    }
+
+    // MARK: - Awaitable sync
+
+    /// Sync, and return when the sync this call started *or joined* has finished.
+    ///
+    /// This is what pull-to-refresh awaits. Calling `triggerManualSync()` and then polling
+    /// `isSyncInProgress` does not work: the spawned task has not yet claimed the flag when
+    /// the first poll runs, so the poll sees `false` and the refresh indicator goes away
+    /// before the sync has started.
+    ///
+    /// The caller is parked as a waiter rather than awaiting `performBackgroundSync`
+    /// directly, for two reasons. A caller that arrives mid-sync has nothing of its own to
+    /// await, yet must still return when that sync ends. And SwiftUI cancels a
+    /// `.refreshable` task when its view goes away; the sync is shared with launch,
+    /// activation and background refresh, so it must not be cancelled along with one
+    /// caller. It therefore always runs in its own unstructured task.
+    func syncAndWait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            // Registered before anything can suspend. Whichever sync next releases the flag
+            // resumes this waiter, whether that is the task started below or a sync already
+            // in flight that turns the task below away at the overlap guard.
+            syncWaiters.append(continuation)
+            // `isSyncStartScheduled` covers the gap before the spawned task claims the flag:
+            // a second caller in the same main-actor turn finds it still unclaimed, and
+            // would otherwise start a task of its own.
+            if !isSyncInProgress && !isSyncStartScheduled {
+                isSyncStartScheduled = true
+                Task {
+                    self.isSyncStartScheduled = false
+                    await self.performBackgroundSync()
+                }
+            }
+        }
+    }
+
+    // MARK: - Launch and activation
+
+    /// The one trigger for "sync because the content is stale". Launch and every later
+    /// activation come through here, so they share the gate and cannot double up.
+    ///
+    /// - Returns: the task that will run the sync and finishes when it has, or `nil` when
+    ///   this call started nothing — the gate is closed, or a sync is already running.
+    ///   A call that lands while an earlier one is still pending gets that same task back.
+    /// - Parameters:
+    ///   - needsSync: the staleness gate. `FeedManager.needsSync()` (two hours) in production.
+    ///   - launchDelay: applied to the first activation only, where the first frame and its
+    ///     `@Query` fetches are still in progress. Returning to a running app has no first
+    ///     frame to protect.
+    ///   - prerequisite: work that must finish before the sync reads the store.
+    @discardableResult
+    func syncIfStale(
+        needsSync: @MainActor () -> Bool = { FeedManager.needsSync() },
+        launchDelay: Duration = .milliseconds(1500),
+        after prerequisite: (@Sendable () async -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        // The first activation is the cold launch whether or not it ends up syncing.
+        let isFirstActivation = !hasHandledFirstActivation
+        hasHandledFirstActivation = true
+
+        // On a cold launch `onAppear` and the scene becoming active arrive together, and the
+        // first of them is still sitting in its delay with the flag unclaimed. Hand the
+        // second the same task rather than a sync of its own.
+        if let pendingStaleSync { return pendingStaleSync }
+
+        guard !isSyncInProgress, needsSync() else { return nil }
+
+        let task = Task(priority: .utility) { [weak self] in
+            await prerequisite?()
+            if isFirstActivation {
+                try? await Task.sleep(for: launchDelay)
+            }
+            await self?.syncAndWait()
+            self?.pendingStaleSync = nil
+        }
+        pendingStaleSync = task
+        return task
     }
 }
 

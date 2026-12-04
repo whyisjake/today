@@ -7,7 +7,18 @@
 
 import Foundation
 
-class RSSParser: NSObject, XMLParserDelegate {
+/// `nonisolated` at type level, and it has to stay that way. This module builds with
+/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, so an unannotated `RSSParser` was main-actor
+/// isolated: the `@concurrent` sync pipeline hopped to the main actor for every `parse` call
+/// and the whole parse, texturizing included, ran on the main thread. Nonisolated, `parse`
+/// runs on whatever thread calls it — the global executor from the pipeline, the main actor
+/// from `FeedManager`. The annotation is on the type so it also covers `init`, the
+/// `XMLParserDelegate` callbacks and anything added later.
+nonisolated class RSSParser: NSObject, XMLParserDelegate {
+    /// Where the last parse body ran. Written by the parse entry point, read by the sync
+    /// pipeline's `sync-feed-parse` interval.
+    let parseThreadProbe = Perf.ParseThreadProbe()
+
     private var currentElement = ""
     private var currentTitle = ""
     private var currentLink = ""
@@ -26,6 +37,34 @@ class RSSParser: NSObject, XMLParserDelegate {
     private var feedTitleParsed = false
 
     private(set) var articles: [ParsedArticle] = []
+
+    /// The most items one parse turns into articles.
+    ///
+    /// Texturizing is most of a parse's cost, and long-running podcast feeds carry their whole
+    /// archive: 721 episodes with full show notes in one feed, 11.9 s to parse of which 9.9 s
+    /// was texturizing. The app only shows recent articles, and items already stored are
+    /// kept, so the newest `maxArticlesPerParse` by date are processed and the rest skipped.
+    /// A feed with this many items or fewer parses exactly as before.
+    static let maxArticlesPerParse = 50
+
+    /// An item as read from the XML, before the costly normalizing and texturizing.
+    private struct RawItem {
+        let title: String
+        let link: String
+        let description: String
+        let content: String
+        let contentEncoded: String
+        let imageUrl: String
+        let feedImageUrl: String
+        let publishedDate: Date?
+        let author: String
+        let guid: String
+        let audioUrl: String
+        let audioDurationString: String
+        let audioType: String
+    }
+
+    private var rawItems: [RawItem] = []
     private(set) var feedTitle = ""
     private(set) var feedDescription = ""
     private(set) var feedImageUrl = ""  // Channel-level image (podcast artwork)
@@ -37,7 +76,10 @@ class RSSParser: NSObject, XMLParserDelegate {
     private(set) var cloudRegisterProcedure: String?
     private(set) var cloudProtocol: String?
 
-    struct ParsedArticle {
+    /// Annotated in its own right rather than relying on the enclosing type: this value is
+    /// built inside the parse and carried across the pipeline's task group, so it must be
+    /// constructible off-main and `Sendable` whatever happens to `RSSParser`'s annotation.
+    nonisolated struct ParsedArticle: Sendable {
         let title: String
         let link: String
         let description: String?
@@ -60,9 +102,14 @@ class RSSParser: NSObject, XMLParserDelegate {
     }
 
     func parse(data: Data) -> Bool {
+        SyncIsolation.assertOffMainDuringSync(.rssParser)
+        parseThreadProbe.recordCurrentThread()
         let parser = XMLParser(data: data)
         parser.delegate = self
         let success = parser.parse()
+
+        articles = Self.newest(rawItems, limit: Self.maxArticlesPerParse).map(makeArticle)
+        rawItems = []
 
         // Normalize feed-level fields after parsing completes
         if success {
@@ -237,65 +284,101 @@ class RSSParser: NSObject, XMLParserDelegate {
             // Use link as guid if guid is not provided
             let finalGuid = currentGuid.isEmpty ? currentLink : currentGuid
 
-            // If no explicit image found, try to extract from HTML content or use feed image
-            var finalImageUrl = currentImageUrl
-            if finalImageUrl.isEmpty {
-                // Try content:encoded first, then content, then description
-                if !currentContentEncoded.isEmpty {
-                    finalImageUrl = extractFirstImageUrl(from: currentContentEncoded)
-                } else if !currentContent.isEmpty {
-                    finalImageUrl = extractFirstImageUrl(from: currentContent)
-                } else if !currentDescription.isEmpty {
-                    finalImageUrl = extractFirstImageUrl(from: currentDescription)
-                }
-            }
-            // Fall back to feed-level image (e.g., podcast channel artwork)
-            if finalImageUrl.isEmpty && !feedImageUrl.isEmpty {
-                finalImageUrl = feedImageUrl
-            }
-
-            let processedTitle = normalizeWhitespace(currentTitle).decodeHTMLEntities().texturize()
-            let processedDescription = currentDescription.isEmpty ? nil : normalizeWhitespace(currentDescription).decodeHTMLEntities().texturize()
-
-            var processedContent: String? = nil
-            if !currentContent.isEmpty {
-                processedContent = normalizeWhitespace(currentContent).decodeHTMLEntities().texturize()
-            }
-
-            var processedContentEncoded: String? = nil
-            if !currentContentEncoded.isEmpty {
-                processedContentEncoded = normalizeWhitespace(currentContentEncoded).decodeHTMLEntities().texturize()
-            }
-
-            // Extract Reddit metadata if this is a Reddit post
-            let redditMetadata = extractRedditMetadata(from: processedContentEncoded ?? processedContent, link: currentLink)
-            
-            // Parse audio duration if available
-            let audioDuration: TimeInterval? = currentAudioDurationString.isEmpty ? nil : parseDuration(currentAudioDurationString)
-
-            let article = ParsedArticle(
-                title: processedTitle,
+            rawItems.append(RawItem(
+                title: currentTitle,
                 link: currentLink,
-                description: processedDescription,
-                content: processedContent,
-                contentEncoded: processedContentEncoded,
-                imageUrl: finalImageUrl.isEmpty ? nil : finalImageUrl,
+                description: currentDescription,
+                content: currentContent,
+                contentEncoded: currentContentEncoded,
+                imageUrl: currentImageUrl,
+                feedImageUrl: feedImageUrl,
                 publishedDate: parseDate(currentPubDate),
-                author: currentAuthor.isEmpty ? nil : normalizeWhitespace(currentAuthor),
+                author: currentAuthor,
                 guid: finalGuid,
-                redditSubreddit: redditMetadata.subreddit,
-                redditCommentsUrl: redditMetadata.commentsUrl,
-                redditPostId: redditMetadata.postId,
-                audioUrl: currentAudioUrl.isEmpty ? nil : currentAudioUrl,
-                audioDuration: audioDuration,
-                audioType: currentAudioType.isEmpty ? nil : currentAudioType
-            )
-
-            articles.append(article)
+                audioUrl: currentAudioUrl,
+                audioDurationString: currentAudioDurationString,
+                audioType: currentAudioType
+            ))
         } else if elementName == "title" && !insideItem {
             // Mark feed title as parsed when we finish the feed-level title element
             feedTitleParsed = true
         }
+    }
+
+    /// The newest `limit` items by published date, in document order. Undated items rank
+    /// after dated ones, and ties keep document order, so a feed with no dates keeps its
+    /// first `limit` items.
+    private static func newest(_ items: [RawItem], limit: Int) -> [RawItem] {
+        guard items.count > limit else { return items }
+        let keep = Set(
+            items.indices
+                .sorted { lhs, rhs in
+                    let l = items[lhs].publishedDate ?? .distantPast
+                    let r = items[rhs].publishedDate ?? .distantPast
+                    return l != r ? l > r : lhs < rhs
+                }
+                .prefix(limit)
+        )
+        return items.indices.filter(keep.contains).map { items[$0] }
+    }
+
+    /// Normalizes, decodes and texturizes one item. Unchanged from when this ran per item
+    /// inside the XML pass; it moved here so skipped items never pay for it.
+    private func makeArticle(_ item: RawItem) -> ParsedArticle {
+        // If no explicit image found, try to extract from HTML content or use feed image
+        var finalImageUrl = item.imageUrl
+        if finalImageUrl.isEmpty {
+            // Try content:encoded first, then content, then description
+            if !item.contentEncoded.isEmpty {
+                finalImageUrl = extractFirstImageUrl(from: item.contentEncoded)
+            } else if !item.content.isEmpty {
+                finalImageUrl = extractFirstImageUrl(from: item.content)
+            } else if !item.description.isEmpty {
+                finalImageUrl = extractFirstImageUrl(from: item.description)
+            }
+        }
+        // Fall back to the feed-level image (e.g. podcast channel artwork) as it stood when
+        // the item was read
+        if finalImageUrl.isEmpty && !item.feedImageUrl.isEmpty {
+            finalImageUrl = item.feedImageUrl
+        }
+
+        let processedTitle = normalizeWhitespace(item.title).decodeHTMLEntities().texturize()
+        let processedDescription = item.description.isEmpty ? nil : normalizeWhitespace(item.description).decodeHTMLEntities().texturize()
+
+        var processedContent: String? = nil
+        if !item.content.isEmpty {
+            processedContent = normalizeWhitespace(item.content).decodeHTMLEntities().texturize()
+        }
+
+        var processedContentEncoded: String? = nil
+        if !item.contentEncoded.isEmpty {
+            processedContentEncoded = normalizeWhitespace(item.contentEncoded).decodeHTMLEntities().texturize()
+        }
+
+        // Extract Reddit metadata if this is a Reddit post
+        let redditMetadata = extractRedditMetadata(from: processedContentEncoded ?? processedContent, link: item.link)
+
+        // Parse audio duration if available
+        let audioDuration: TimeInterval? = item.audioDurationString.isEmpty ? nil : parseDuration(item.audioDurationString)
+
+        return ParsedArticle(
+            title: processedTitle,
+            link: item.link,
+            description: processedDescription,
+            content: processedContent,
+            contentEncoded: processedContentEncoded,
+            imageUrl: finalImageUrl.isEmpty ? nil : finalImageUrl,
+            publishedDate: item.publishedDate,
+            author: item.author.isEmpty ? nil : normalizeWhitespace(item.author),
+            guid: item.guid,
+            redditSubreddit: redditMetadata.subreddit,
+            redditCommentsUrl: redditMetadata.commentsUrl,
+            redditPostId: redditMetadata.postId,
+            audioUrl: item.audioUrl.isEmpty ? nil : item.audioUrl,
+            audioDuration: audioDuration,
+            audioType: item.audioType.isEmpty ? nil : item.audioType
+        )
     }
 
     /// Normalize whitespace in text - collapses multiple spaces/newlines into single space and trims

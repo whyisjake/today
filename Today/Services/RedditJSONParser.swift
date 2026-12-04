@@ -9,7 +9,9 @@ import Foundation
 
 // MARK: - Reddit Comment Model
 
-struct RedditComment: Identifiable {
+/// `nonisolated` because `RedditJSONParser` builds these inside the parse, which no longer
+/// runs on the main actor. Only the relative-time formatting below is view-side.
+nonisolated struct RedditComment: Identifiable {
     let id: String
     let author: String
     let body: String
@@ -21,24 +23,34 @@ struct RedditComment: Identifiable {
     let isOP: Bool // True if this comment is from the original poster
     var replies: [RedditComment]
 
-    // Use a shared formatter to avoid creating new ones constantly
-    private static let timeAgoFormatter: RelativeDateTimeFormatter = {
+    // Use a shared formatter to avoid creating new ones constantly.
+    // Main-actor on purpose: the formatter is shared mutable state that only views read, so
+    // it stays where it always ran rather than becoming reachable from the parse.
+    @MainActor private static let timeAgoFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         return formatter
     }()
 
-    var timeAgo: String {
+    @MainActor var timeAgo: String {
         Self.timeAgoFormatter.localizedString(for: createdUtc, relativeTo: Date())
     }
 }
 
 // MARK: - Reddit JSON Parser
 
-class RedditJSONParser {
+/// `nonisolated` at type level so the `@concurrent` sync pipeline parses on its own thread
+/// instead of hopping to the main actor. See the note on `RSSParser`.
+nonisolated class RedditJSONParser {
+
+    /// Where the last parse body ran. Written by the parse entry point, read by the sync
+    /// pipeline's `sync-feed-parse` interval.
+    let parseThreadProbe = Perf.ParseThreadProbe()
 
     /// Parse a subreddit JSON feed (list of posts)
     func parseSubredditFeed(data: Data) throws -> (feedTitle: String, feedDescription: String, articles: [ParsedRedditPost]) {
+        SyncIsolation.assertOffMainDuringSync(.redditParser)
+        parseThreadProbe.recordCurrentThread()
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let data = json["data"] as? [String: Any],
               let children = data["children"] as? [[String: Any]] else {
@@ -65,6 +77,7 @@ class RedditJSONParser {
 
     /// Parse a single Reddit post JSON (includes comments)
     func parsePostWithComments(data: Data) throws -> (post: ParsedRedditPost, comments: [RedditComment]) {
+        SyncIsolation.assertOffMainDuringSync(.redditParser)
         guard let jsonArray = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               jsonArray.count >= 2 else {
             throw RedditError.parsingFailed
@@ -330,7 +343,7 @@ class RedditJSONParser {
         )
     }
 
-    enum RedditError: LocalizedError {
+    nonisolated enum RedditError: LocalizedError {
         case parsingFailed
 
         var errorDescription: String? {
@@ -344,7 +357,7 @@ class RedditJSONParser {
 
 // MARK: - Parsed Reddit Post Model
 
-struct RedditGalleryImage: Identifiable {
+nonisolated struct RedditGalleryImage: Identifiable {
     let id = UUID()
     let url: String
     let videoUrl: String?  // MP4 version for animated GIFs
@@ -353,7 +366,7 @@ struct RedditGalleryImage: Identifiable {
     let isAnimated: Bool  // True if this is an animated GIF/video
 }
 
-struct ParsedRedditPost {
+nonisolated struct ParsedRedditPost {
     let id: String
     let title: String
     let author: String
