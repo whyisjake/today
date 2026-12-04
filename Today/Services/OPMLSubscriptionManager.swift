@@ -115,9 +115,13 @@ class OPMLSubscriptionManager: ObservableObject {
     }
 
     // MARK: - Off-main stages
+    //
+    // The value types below are `nonisolated` because the stages that build and read them
+    // are. Left to the module default they are main-actor isolated, which makes their
+    // initialisers, computed properties and `Equatable` conformance main-actor too.
 
     /// Sendable snapshot of a subscription, so the fetch/parse stage needs no model access.
-    struct SubscriptionSnapshot: Sendable {
+    nonisolated struct SubscriptionSnapshot: Sendable {
         let url: String
         let title: String
         let defaultCategory: String
@@ -126,7 +130,7 @@ class OPMLSubscriptionManager: ObservableObject {
     }
 
     /// Result of the off-main fetch and parse.
-    struct FetchedOPML: Sendable {
+    nonisolated struct FetchedOPML: Sendable {
         let wasModified: Bool
         let feeds: [OPMLParser.ParsedFeed]
         let opmlTitle: String?
@@ -135,7 +139,7 @@ class OPMLSubscriptionManager: ObservableObject {
     }
 
     /// Sendable snapshot of a feed this subscription manages.
-    struct ManagedFeedSnapshot: Sendable {
+    nonisolated struct ManagedFeedSnapshot: Sendable {
         let id: PersistentIdentifier
         let url: String
         let sourceURL: String?
@@ -151,7 +155,7 @@ class OPMLSubscriptionManager: ObservableObject {
     /// What a sync should change. Computed without touching the model graph so it can be
     /// unit-tested directly — this code has produced duplicate feeds before, which is why
     /// `DatabaseMigration.deduplicateFeeds` exists.
-    struct OPMLDiff: Sendable, Equatable {
+    nonisolated struct OPMLDiff: Sendable, Equatable {
         var feedsToAdd: [OPMLParser.ParsedFeed] = []
         var feedIDsToDeactivate: [PersistentIdentifier] = []
         /// Managed feeds still present in the remote OPML. They are reactivated in case an

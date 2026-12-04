@@ -797,6 +797,255 @@ final class SyncIsolationTests: XCTestCase {
         }
     }
 
+    // MARK: - Sync-path helpers must not need the main actor (U3)
+
+    /// Holds the main thread inside a main-queue block until released.
+    ///
+    /// The stall tests above measure how long main went quiet. These tests ask the opposite
+    /// question: with main unavailable, does the work finish at all? A helper that is
+    /// main-actor isolated by default cannot, so it waits out the block and the elapsed time
+    /// reads as the ceiling rather than as the few milliseconds a mock fetch takes. The
+    /// ceiling is why a regression fails with a number instead of hanging the suite.
+    private final class MainThreadBlock: @unchecked Sendable {
+        static let ceiling: TimeInterval = 3
+        private let release = DispatchSemaphore(value: 0)
+
+        /// Returns once the main thread is parked inside the block.
+        func hold() async {
+            let release = self.release
+            await withCheckedContinuation { (parked: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async {
+                    parked.resume()
+                    _ = release.wait(timeout: .now() + Self.ceiling)
+                }
+            }
+        }
+
+        func letGo() { release.signal() }
+    }
+
+    /// Runs `work` with the main thread blocked and returns how long it took.
+    private func elapsedWithMainBlocked(
+        _ work: @Sendable () async throws -> Void
+    ) async rethrows -> TimeInterval {
+        let block = MainThreadBlock()
+        await block.hold()
+        defer { block.letGo() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        try await work()
+        return TimeInterval(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+    }
+
+    private func assertDidNotWaitForMain(
+        _ elapsed: TimeInterval, _ what: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        print("🧪 [SyncIsolation] \(what): \(Int(elapsed * 1000))ms with the main thread blocked")
+        XCTAssertLessThan(
+            elapsed, MainThreadBlock.ceiling / 2,
+            "\(what) waited for the main thread, so something it calls is main-actor isolated",
+            file: file, line: line
+        )
+    }
+
+    private struct FetchReading: Sendable {
+        let wasModified: Bool
+        let byteCount: Int
+        let etag: String?
+    }
+
+    @concurrent nonisolated private static func conditionalFetchFromConcurrent(
+        _ url: URL, etag: String? = nil, session: URLSession
+    ) async throws -> FetchReading {
+        let response = try await ConditionalHTTPClient.conditionalFetch(
+            url: url, lastModified: nil, etag: etag, session: session
+        )
+        return FetchReading(
+            wasModified: response.wasModified,
+            byteCount: response.data?.count ?? -1,
+            etag: response.etag
+        )
+    }
+
+    func testConditionalFetchFromConcurrentFunctionCompletesWhileMainIsBlocked() async throws {
+        let url = try XCTUnwrap(URL(string: "https://blocked.example.com/rss.xml"))
+        MockURLProtocol.mockResponses[url] = MockURLProtocol.MockResponse(
+            statusCode: 200, headers: ["ETag": "\"v1\""], data: Data("body".utf8), redirectURL: nil
+        )
+        let session = try XCTUnwrap(mockSession)
+        let reading = Box<FetchReading>()
+
+        let elapsed = try await elapsedWithMainBlocked {
+            reading.set(try await Self.conditionalFetchFromConcurrent(url, session: session))
+        }
+
+        XCTAssertEqual(reading.value?.wasModified, true)
+        XCTAssertEqual(reading.value?.byteCount, 4)
+        XCTAssertEqual(reading.value?.etag, "\"v1\"")
+        assertDidNotWaitForMain(elapsed, "conditionalFetch from a @concurrent function")
+    }
+
+    func testConditionalFetch304FromConcurrentFunctionCompletesWhileMainIsBlocked() async throws {
+        let url = try XCTUnwrap(URL(string: "https://blocked.example.com/unchanged.xml"))
+        MockURLProtocol.mockResponses[url] = MockURLProtocol.MockResponse(
+            statusCode: 304, headers: [:], data: nil, redirectURL: nil
+        )
+        let session = try XCTUnwrap(mockSession)
+        let reading = Box<FetchReading>()
+
+        let elapsed = try await elapsedWithMainBlocked {
+            reading.set(try await Self.conditionalFetchFromConcurrent(url, etag: "\"v1\"", session: session))
+        }
+
+        XCTAssertEqual(reading.value?.wasModified, false)
+        XCTAssertEqual(reading.value?.byteCount, -1, "a 304 carries no body")
+        XCTAssertEqual(reading.value?.etag, "\"v1\"", "a 304 keeps the caller's validator")
+        assertDidNotWaitForMain(elapsed, "conditionalFetch 304 from a @concurrent function")
+    }
+
+    /// The error path must not need main either: a cancelled fetch throws straight away.
+    func testCancelledConditionalFetchThrowsWhileMainIsBlocked() async throws {
+        let url = try XCTUnwrap(URL(string: "https://blocked.example.com/slow.xml"))
+        MockURLProtocol.mockResponses[url] = MockURLProtocol.MockResponse(
+            statusCode: 200, headers: [:], data: Data("late".utf8), redirectURL: nil, delay: 10
+        )
+        let session = try XCTUnwrap(mockSession)
+        let threw = Counter()
+
+        let elapsed = await elapsedWithMainBlocked {
+            let task = Task {
+                try await Self.conditionalFetchFromConcurrent(url, session: session)
+            }
+            task.cancel()
+            do {
+                _ = try await task.value
+            } catch {
+                threw.set(1)
+            }
+        }
+
+        XCTAssertEqual(threw.value, 1, "a cancelled fetch must throw rather than return a response")
+        assertDidNotWaitForMain(elapsed, "cancelled conditionalFetch")
+    }
+
+    /// The fetch phase end to end, mixing a body, a 304 and a failure, with main unavailable.
+    func testFetchPhaseCompletesWhileMainIsBlocked() async throws {
+        let rss = try makeRequest("https://blocked.example.com/a.xml", body: Self.largeRSSBody(items: 3))
+        let unchanged = try makeRequest("https://blocked.example.com/b.xml", body: Data())
+        MockURLProtocol.mockResponses[try XCTUnwrap(URL(string: unchanged.url))] =
+            MockURLProtocol.MockResponse(statusCode: 304, headers: [:], data: nil, redirectURL: nil)
+        let broken = try makeRequest("https://blocked.example.com/c.xml", body: Data("not a feed".utf8))
+        let session = try XCTUnwrap(mockSession)
+        let results = Box<FetchPhaseResults>()
+
+        let elapsed = await elapsedWithMainBlocked {
+            results.set(await BackgroundFeedSync.parseAllFeedsInBackground(
+                requests: [rss, unchanged, broken], session: session
+            ))
+        }
+
+        let phase = try XCTUnwrap(results.value)
+        XCTAssertEqual(phase.parsed.count, 2)
+        XCTAssertEqual(phase.parsed.first { $0.feedID == rss.id }?.articles.count, 3)
+        XCTAssertEqual(phase.parsed.first { $0.feedID == unchanged.id }?.wasModified, false)
+        XCTAssertEqual(phase.failures.map(\.id), [broken.id])
+        XCTAssertTrue(phase.hadAnySuccess)
+        assertDidNotWaitForMain(elapsed, "parseAllFeedsInBackground")
+    }
+
+    @concurrent nonisolated private static func diffFromConcurrent(
+        managed: [OPMLSubscriptionManager.ManagedFeedSnapshot],
+        remote: [OPMLParser.ParsedFeed]
+    ) async -> OPMLSubscriptionManager.OPMLDiff {
+        OPMLSubscriptionManager.computeDiff(
+            fetched: OPMLSubscriptionManager.FetchedOPML(
+                wasModified: true, feeds: remote, opmlTitle: nil, lastModified: nil, etag: nil
+            ),
+            managed: managed,
+            defaultCategory: "General"
+        )
+    }
+
+    /// `computeDiff`, `matchURL` and `FeedURLNormalizer.httpOnlyDomains` from the pool. The
+    /// http-only domain is the case that reads the static set.
+    func testOPMLDiffAndURLNormalizerRunFromConcurrentFunctionWhileMainIsBlocked() async throws {
+        let kept = try makeRequest("https://kept.example.com/rss.xml", body: Data())
+        let exempt = try makeRequest("http://scripting.com/rss.xml", body: Data())
+        let gone = try makeRequest("https://gone.example.com/rss.xml", body: Data())
+        let managed = [
+            // Stored upgraded to https, listed remotely as http: must still match.
+            OPMLSubscriptionManager.ManagedFeedSnapshot(
+                id: kept.id, url: "https://moved.example.com/rss.xml",
+                sourceURL: "https://kept.example.com/rss.xml"
+            ),
+            OPMLSubscriptionManager.ManagedFeedSnapshot(id: exempt.id, url: exempt.url, sourceURL: nil),
+            OPMLSubscriptionManager.ManagedFeedSnapshot(id: gone.id, url: gone.url, sourceURL: nil)
+        ]
+        let remote = [
+            OPMLParser.ParsedFeed(url: "http://kept.example.com/rss.xml", title: "Kept", category: "Tech"),
+            OPMLParser.ParsedFeed(url: "http://scripting.com/rss.xml", title: "Exempt", category: "Tech")
+        ]
+        let diff = Box<OPMLSubscriptionManager.OPMLDiff>()
+
+        let elapsed = await elapsedWithMainBlocked {
+            diff.set(await Self.diffFromConcurrent(managed: managed, remote: remote))
+        }
+
+        let computed = try XCTUnwrap(diff.value)
+        XCTAssertTrue(computed.feedsToAdd.isEmpty, "both remote feeds are already managed")
+        XCTAssertEqual(computed.feedIDsToDeactivate, [gone.id])
+        XCTAssertTrue(computed.feedIDsToReactivate.isEmpty)
+        assertDidNotWaitForMain(elapsed, "computeDiff from a @concurrent function")
+    }
+
+    func testBackfillDerivedArticleFieldsFromDetachedTaskCompletesAndSetsItsFlag() async throws {
+        let key = "hasCompletedDerivedArticleFieldsBackfill_v1"
+        let saved = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.removeObject(forKey: key)
+        defer {
+            if let saved {
+                UserDefaults.standard.set(saved, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        let context = ModelContext(container)
+        for index in 0..<3 {
+            let article = Article(
+                title: "Old \(index)", link: "https://example.com/old/\(index)",
+                articleDescription: "<p>Body \(index)</p>",
+                publishedDate: Date(timeIntervalSince1970: 1_700_000_000 + Double(index)),
+                guid: "old-\(index)", feed: nil
+            )
+            article.plainTextDescription = nil
+            article.isMinimalContentCached = nil
+            context.insert(article)
+        }
+        try context.save()
+
+        let container = try XCTUnwrap(self.container)
+        let elapsed = await elapsedWithMainBlocked {
+            await Task.detached {
+                await DatabaseMigration.shared.backfillDerivedArticleFields(container: container)
+            }.value
+        }
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: key), "a full pass must set the completion flag")
+        let filled = try ModelContext(container).fetch(FetchDescriptor<Article>())
+        XCTAssertEqual(filled.count, 3)
+        XCTAssertTrue(filled.allSatisfy { $0.plainTextDescription != nil && $0.isMinimalContentCached != nil })
+        assertDidNotWaitForMain(elapsed, "backfillDerivedArticleFields from a detached task")
+    }
+
+    /// A value a `@Sendable` closure can write and the test can read afterwards.
+    private final class Box<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value?
+        func set(_ newValue: Value) { lock.lock(); stored = newValue; lock.unlock() }
+        var value: Value? { lock.lock(); defer { lock.unlock() }; return stored }
+    }
+
     // MARK: - Canonical form and digest
 
     /// Every field of a parsed article, in a fixed order. Compared as text so a failure in

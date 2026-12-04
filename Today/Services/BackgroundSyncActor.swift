@@ -10,7 +10,11 @@ import Foundation
 import SwiftData
 
 /// Parsed feed data ready for insertion
-struct ParsedFeedData: Sendable {
+///
+/// The value types in this file are `nonisolated`: the pipeline that builds and reads them
+/// is, and under the module's main-actor default their initialisers and computed properties
+/// would otherwise be main-actor isolated.
+nonisolated struct ParsedFeedData: Sendable {
     let feedID: PersistentIdentifier
     let articles: [RSSParser.ParsedArticle]
     let wasModified: Bool
@@ -23,7 +27,7 @@ struct ParsedFeedData: Sendable {
 ///
 /// A struct rather than a labelled tuple so it can be handed to a task group task without
 /// destructuring it at every call site.
-struct FeedFetchRequest: Sendable {
+nonisolated struct FeedFetchRequest: Sendable {
     let id: PersistentIdentifier
     let url: String
     let lastModified: String?
@@ -31,14 +35,14 @@ struct FeedFetchRequest: Sendable {
 }
 
 /// A feed whose fetch or parse failed. `Error` so it can ride in a `Result`.
-struct FeedFailure: Sendable, Error {
+nonisolated struct FeedFailure: Sendable, Error {
     let id: PersistentIdentifier
     let message: String
 }
 
 /// Everything the fetch phase learned. Failures are carried rather than dropped so the sync
 /// can tell "nothing changed" apart from "nothing worked".
-struct FetchPhaseResults: Sendable {
+nonisolated struct FetchPhaseResults: Sendable {
     var parsed: [ParsedFeedData] = []
     var failures: [FeedFailure] = []
 
@@ -114,7 +118,11 @@ nonisolated enum SyncIsolation {
 
 /// Service for background feed syncing
 /// Both parsing and database insertion run off the main thread
-enum BackgroundFeedSync {
+///
+/// `nonisolated` at type level so a member added without an annotation does not land on the
+/// main actor by default — `maxConcurrentRequests` did. The async entry points still need
+/// `@concurrent` each: `nonisolated` alone would run them on the caller's executor.
+nonisolated enum BackgroundFeedSync {
 
     /// Sync all active feeds
     /// - Parsing and insertion both happen on background threads via a background ModelContext
@@ -300,7 +308,7 @@ enum BackgroundFeedSync {
     }
 
     /// Result of fetching and parsing a feed with conditional GET support
-    private struct FetchParseResult {
+    nonisolated private struct FetchParseResult {
         let articles: [RSSParser.ParsedArticle]
         let wasModified: Bool
         let lastModified: String?
@@ -630,7 +638,7 @@ enum BackgroundFeedSync {
         save(context, label: "feed health")
     }
 
-    enum SyncError: LocalizedError {
+    nonisolated enum SyncError: LocalizedError {
         case invalidURL
         case parsingFailed
 
