@@ -7,11 +7,17 @@
 
 import Foundation
 
-class RSSParser: NSObject, XMLParserDelegate {
+/// `nonisolated` at type level, and it has to stay that way. This module builds with
+/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, so an unannotated `RSSParser` was main-actor
+/// isolated: the `@concurrent` sync pipeline hopped to the main actor for every `parse` call
+/// and the whole parse, texturizing included, ran on the main thread. Nonisolated, `parse`
+/// runs on whatever thread calls it — the global executor from the pipeline, the main actor
+/// from `FeedManager`. The annotation is on the type so it also covers `init`, the
+/// `XMLParserDelegate` callbacks and anything added later.
+nonisolated class RSSParser: NSObject, XMLParserDelegate {
     /// Where the last parse body ran. Written by the parse entry point, read by the sync
-    /// pipeline's `sync-feed-parse` interval. `nonisolated` so the pipeline can read it
-    /// without a hop of its own.
-    nonisolated let parseThreadProbe = Perf.ParseThreadProbe()
+    /// pipeline's `sync-feed-parse` interval.
+    let parseThreadProbe = Perf.ParseThreadProbe()
 
     private var currentElement = ""
     private var currentTitle = ""
@@ -42,7 +48,10 @@ class RSSParser: NSObject, XMLParserDelegate {
     private(set) var cloudRegisterProcedure: String?
     private(set) var cloudProtocol: String?
 
-    struct ParsedArticle {
+    /// Annotated in its own right rather than relying on the enclosing type: this value is
+    /// built inside the parse and carried across the pipeline's task group, so it must be
+    /// constructible off-main and `Sendable` whatever happens to `RSSParser`'s annotation.
+    nonisolated struct ParsedArticle: Sendable {
         let title: String
         let link: String
         let description: String?
@@ -65,6 +74,7 @@ class RSSParser: NSObject, XMLParserDelegate {
     }
 
     func parse(data: Data) -> Bool {
+        SyncIsolation.assertOffMainDuringSync(.rssParser)
         parseThreadProbe.recordCurrentThread()
         let parser = XMLParser(data: data)
         parser.delegate = self

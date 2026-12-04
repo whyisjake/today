@@ -11,12 +11,14 @@ import Foundation
 
 /// Parser for JSON Feed format (https://www.jsonfeed.org)
 /// Inherits from NSObject for proper memory management with String/NSString bridging
-class JSONFeedParser: NSObject {
+///
+/// `nonisolated` at type level so the `@concurrent` sync pipeline parses on its own thread
+/// instead of hopping to the main actor. See the note on `RSSParser`.
+nonisolated class JSONFeedParser: NSObject {
 
     /// Where the last parse body ran. Written by the parse entry point, read by the sync
-    /// pipeline's `sync-feed-parse` interval. `nonisolated` so the pipeline can read it
-    /// without a hop of its own.
-    nonisolated let parseThreadProbe = Perf.ParseThreadProbe()
+    /// pipeline's `sync-feed-parse` interval.
+    let parseThreadProbe = Perf.ParseThreadProbe()
 
     private(set) var articles: [RSSParser.ParsedArticle] = []
     private(set) var feedTitle = ""
@@ -25,6 +27,7 @@ class JSONFeedParser: NSObject {
     /// Parse JSON Feed data
     /// Supports both JSON Feed 1.0 and 1.1
     func parse(data: Data) throws -> Bool {
+        SyncIsolation.assertOffMainDuringSync(.jsonFeedParser)
         parseThreadProbe.recordCurrentThread()
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
@@ -225,7 +228,7 @@ class JSONFeedParser: NSObject {
         return nil
     }
     
-    enum JSONFeedError: LocalizedError {
+    nonisolated enum JSONFeedError: LocalizedError {
         case invalidFormat
         case parsingFailed
         

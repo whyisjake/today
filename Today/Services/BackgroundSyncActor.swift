@@ -46,6 +46,72 @@ struct FetchPhaseResults: Sendable {
     var hadAnySuccess: Bool { !parsed.isEmpty }
 }
 
+/// Marks a task as part of the sync pipeline, and guards the work that must stay off-main
+/// while it is.
+///
+/// The parsers and `Texturizer` are legitimately called from the main actor too
+/// (`FeedManager.addFeed`, OPML import in `FeedListView`, `RedditPostView`), so they cannot
+/// assert `!Thread.isMainThread` unconditionally. Instead the pipeline sets this task-local
+/// for its duration and each guarded entry asserts only while it is set. A task-local follows
+/// the task across an actor hop, so if a parser is ever made main-actor again the assertion
+/// fires on the main thread, inside the parse — the one place the entry-point asserts in
+/// `syncAllFeeds` and `insertArticlesInChunks` cannot see.
+nonisolated enum SyncIsolation {
+    /// True for the duration of `BackgroundFeedSync.syncAllFeeds` and
+    /// `OPMLSubscriptionManager.fetchAndParse`, including their child tasks.
+    @TaskLocal static var isSyncPipeline = false
+
+    /// The entries that carry the guard.
+    enum Site: String, CaseIterable, Sendable {
+        case rssParser = "RSSParser.parse"
+        case jsonFeedParser = "JSONFeedParser.parse"
+        case redditParser = "RedditJSONParser.parse"
+        case opmlParser = "OPMLParser.parse"
+        case texturizer = "Texturizer.texturize"
+    }
+
+    /// The condition the guard traps on, as a value, so it can be tested without trapping.
+    static func isViolation(onMainThread: Bool = Thread.isMainThread) -> Bool {
+        isSyncPipeline && onMainThread
+    }
+
+    /// Call as the first statement of a guarded entry. A no-op outside DEBUG and outside
+    /// the sync pipeline.
+    static func assertOffMainDuringSync(_ site: Site) {
+        #if DEBUG
+        guard isSyncPipeline else { return }
+        guardedEntries.increment(site)
+        assert(!Thread.isMainThread, "\(site.rawValue) ran on the main thread during a sync")
+        #endif
+    }
+
+    #if DEBUG
+    /// How many times each guarded entry has run with the marker set.
+    ///
+    /// Exists so a test can tell that the pipeline really does set the marker. Without it,
+    /// deleting the `withValue` in `syncAllFeeds` would leave every assertion above in place
+    /// and switched off — an annotation that looks right and does nothing.
+    static let guardedEntries = GuardedEntryCounter()
+
+    final class GuardedEntryCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var counts: [Site: Int] = [:]
+
+        fileprivate func increment(_ site: Site) {
+            lock.lock()
+            counts[site, default: 0] += 1
+            lock.unlock()
+        }
+
+        func count(_ site: Site) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return counts[site, default: 0]
+        }
+    }
+    #endif
+}
+
 /// Service for background feed syncing
 /// Both parsing and database insertion run off the main thread
 enum BackgroundFeedSync {
@@ -67,6 +133,18 @@ enum BackgroundFeedSync {
         // reintroducing a main-thread stall during every sync.
         assert(!Thread.isMainThread, "syncAllFeeds must not run on the main thread")
         #endif
+        // Mark everything below, child tasks included, as sync work. The parsers and
+        // Texturizer assert against this marker from inside the parse.
+        await SyncIsolation.$isSyncPipeline.withValue(true) {
+            await runSync(container: container, session: session)
+        }
+    }
+
+    /// The body of `syncAllFeeds`, run with the sync marker set.
+    @concurrent nonisolated private static func runSync(
+        container: ModelContainer,
+        session: URLSession
+    ) async {
         let syncStartTime = Date()
         let syncInterval = Perf.begin(.syncTotal)
         defer { Perf.end(syncInterval) }

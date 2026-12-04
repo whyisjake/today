@@ -165,13 +165,27 @@ class OPMLSubscriptionManager: ObservableObject {
     /// thread — `@concurrent` rather than plain `nonisolated` because this module builds with
     /// SWIFT_APPROACHABLE_CONCURRENCY, under which a `nonisolated async` function would run
     /// on the caller's executor (here, the main actor).
+    /// - Parameter session: injected by tests; production uses the timeout-configured default.
     @concurrent nonisolated static func fetchAndParse(
-        _ snapshot: SubscriptionSnapshot
+        _ snapshot: SubscriptionSnapshot,
+        session: URLSession = ConditionalHTTPClient.defaultSession
     ) async throws -> FetchedOPML {
         #if DEBUG
         assert(!Thread.isMainThread, "OPML fetch/parse must not run on the main thread")
         #endif
 
+        // Mark the fetch and parse as sync work, so `OPMLParser` asserts from inside the
+        // parse that it has not been pulled back onto the main actor.
+        return try await SyncIsolation.$isSyncPipeline.withValue(true) {
+            try await fetchAndParseMarked(snapshot, session: session)
+        }
+    }
+
+    /// The body of `fetchAndParse`, run with the sync marker set.
+    @concurrent nonisolated private static func fetchAndParseMarked(
+        _ snapshot: SubscriptionSnapshot,
+        session: URLSession
+    ) async throws -> FetchedOPML {
         guard let opmlURL = SafeURL.webOpenable(snapshot.url) else {
             throw NSError(domain: "OPMLSubscription", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Invalid OPML URL"
@@ -182,7 +196,8 @@ class OPMLSubscriptionManager: ObservableObject {
             url: opmlURL,
             lastModified: snapshot.httpLastModified,
             etag: snapshot.httpEtag,
-            additionalHeaders: ["Accept": "application/xml, text/xml, text/x-opml, */*;q=0.1"]
+            additionalHeaders: ["Accept": "application/xml, text/xml, text/x-opml, */*;q=0.1"],
+            session: session
         )
 
         guard response.wasModified, let data = response.data else {
