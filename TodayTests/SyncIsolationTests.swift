@@ -294,7 +294,11 @@ final class SyncIsolationTests: XCTestCase {
             parsedCount.set(results.parsed.first?.articles.count ?? -1)
         }
 
-        XCTAssertEqual(parsedCount.value, 150, "the body must actually have been parsed")
+        // 150 items are read; the parser keeps the newest `maxArticlesPerParse` of them.
+        XCTAssertEqual(
+            parsedCount.value, min(150, RSSParser.maxArticlesPerParse),
+            "the body must actually have been parsed"
+        )
         assertDidNotStallMain(reading, "RSS via parseAllFeedsInBackground")
     }
 

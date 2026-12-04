@@ -306,7 +306,9 @@ nonisolated enum BackgroundFeedSync {
             // Not a feed problem — do not record it against the feed's health.
             return nil
         } catch {
-            // Per-feed failure boundary: one bad feed must never abort the sync.
+            // Per-feed failure boundary: one bad feed must never abort the sync. Logged per
+            // feed: the summary line's failure count alone does not say which or why.
+            Perf.logError("❌ [Sync] \(request.url): \(error.localizedDescription)")
             return .failure(FeedFailure(id: request.id, message: error.localizedDescription))
         }
     }
