@@ -41,6 +41,27 @@ class BackgroundSyncManager: ObservableObject {
     /// Test seam: when set, passes fetch through this session instead of the policy's.
     @MainActor var sessionOverride: URLSession?
 
+    /// Callers of `syncAndWait()` parked until the current sync releases the flag.
+    private var syncWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Set between `syncAndWait()` spawning a sync task and that task starting to run: the
+    /// policy the task will run with. A full request in that gap upgrades it.
+    private var scheduledStartPolicy: SyncPolicy?
+
+    /// The launch or activation sync that has been scheduled and has not yet finished.
+    /// Readable so tests can wait out the one the test host's own launch schedules.
+    private(set) var pendingStaleSync: Task<Void, Never>?
+
+    /// Whether `syncIfStale` has been called in this process. Only the first call is a cold
+    /// launch and carries the launch delay. Internal so tests can put the singleton into
+    /// either state.
+    var hasHandledFirstActivation = false
+
+    /// Test seam: replaces the feed stage of a pass, so `BackgroundSyncManagerTests` can hold
+    /// a sync open, or cancel one mid-flight, without touching the network. Nil in
+    /// production, where the pass runs `BackgroundFeedSync.syncAllFeeds` with its policy.
+    var feedSyncOverride: (@Sendable (ModelContainer) async -> Void)?
+
     /// What a call to `performBackgroundSync` did. Lets the BGTask handler report its result
     /// honestly, and lets tests assert the guard paths without a real `BGTask`.
     enum SyncPassResult: Equatable {
@@ -152,6 +173,9 @@ class BackgroundSyncManager: ObservableObject {
 
     /// Perform the actual background sync
     /// Parsing and insertion run entirely off the main thread via BackgroundFeedSync
+    ///
+    /// Internal rather than private so tests can drive it directly and assert the flag is
+    /// released on every exit path.
     @MainActor
     @discardableResult
     func performBackgroundSync(
@@ -164,19 +188,27 @@ class BackgroundSyncManager: ObservableObject {
         // because the container used to be assigned only in `.onAppear`.
         guard let container = modelContainer else {
             print("⚠️ Sync skipped: no model container yet")
+            // Nothing will run, so nothing would ever release a `syncAndWait()` caller.
+            if !isSyncInProgress { releaseWaiters() }
             return .skippedNoContainer
         }
+        // Check-and-set with no suspension point in between, so two concurrent callers can
+        // never both pass the guard.
         guard !isSyncInProgress else {
-            // Queue a full sync only if the running pass will not already do one.
-            if policy == .userInitiated && onlyFeedIDs == nil && runningPolicy != .userInitiated {
-                queuedFullSync = true
-            }
+            queueFullSyncIfNotCovered(policy: policy, onlyFeedIDs: onlyFeedIDs)
             return .skippedAlreadyRunning
         }
         isSyncInProgress = true
+
+        // Released on *every* exit path, and only by the caller that claimed it — the defer
+        // sits after the guard above so a caller turned away cannot clear the running sync's
+        // flag. The same release wakes everyone parked in `syncAndWait()`, so a sync that is
+        // cancelled cannot leave a pull-to-refresh suspended. The flag is cleared first: a
+        // waiter resumes to find the sync over.
         defer {
             isSyncInProgress = false
             runningPolicy = nil
+            releaseWaiters()
         }
 
         // isSyncInProgress stays true across a queued pass, so a pull-to-refresh spinner
@@ -190,6 +222,21 @@ class BackgroundSyncManager: ObservableObject {
         return .ran(outcome)
     }
 
+    /// A full request that arrives mid-pass runs after it, unless the pass is already full.
+    @MainActor
+    private func queueFullSyncIfNotCovered(policy: SyncPolicy, onlyFeedIDs: Set<PersistentIdentifier>?) {
+        if policy == .userInitiated && onlyFeedIDs == nil && runningPolicy != .userInitiated {
+            queuedFullSync = true
+        }
+    }
+
+    @MainActor
+    private func releaseWaiters() {
+        let waiters = syncWaiters
+        syncWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
     /// One sync pass followed, where appropriate, by OPML subscriptions.
     @MainActor
     private func runPass(
@@ -200,9 +247,15 @@ class BackgroundSyncManager: ObservableObject {
         runningPolicy = onlyFeedIDs == nil ? policy : nil
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
-        let outcome = await BackgroundFeedSync.syncAllFeeds(
-            container: container, policy: policy, session: sessionOverride, onlyFeedIDs: onlyFeedIDs
-        )
+        let outcome: SyncOutcome
+        if let feedSyncOverride {
+            await feedSyncOverride(container)
+            outcome = SyncOutcome()
+        } else {
+            outcome = await BackgroundFeedSync.syncAllFeeds(
+                container: container, policy: policy, session: sessionOverride, onlyFeedIDs: onlyFeedIDs
+            )
+        }
 
         // The OPML managers stay main-actor because they own @Published state and
         // mainContext, but their expensive stages no longer run there: fetch, XML parse,
@@ -230,7 +283,8 @@ class BackgroundSyncManager: ObservableObject {
         await opmlManager.syncAllSubscriptions()
     }
 
-    /// Start a sync without waiting for it.
+    /// Start a sync without waiting for it. Use `syncAndWait()` when the caller needs to know
+    /// it has finished.
     /// Note: This is safe to call multiple times - isSyncInProgress guard in performBackgroundSync prevents overlaps
     /// - Parameter policy: `.userInitiated` (the default) fetches every feed — pull to
     ///   refresh and the Sync buttons. Launch, foreground and the Mac timer pass `.automatic`,
@@ -245,8 +299,103 @@ class BackgroundSyncManager: ObservableObject {
     /// the Not Responding group. A success clears its failure count and moves it back.
     func retryFeeds(_ ids: Set<PersistentIdentifier>) {
         Task {
-            await self.performBackgroundSync(policy: .userInitiated, onlyFeedIDs: ids)
+            await self.performBackgroundSync(policy: .retry, onlyFeedIDs: ids)
         }
+    }
+
+    // MARK: - Awaitable sync
+
+    /// Sync, and return when the sync this call started *or joined* has finished.
+    ///
+    /// This is what pull-to-refresh awaits. Calling `triggerManualSync()` and then polling
+    /// `isSyncInProgress` does not work: the spawned task has not yet claimed the flag when
+    /// the first poll runs, so the poll sees `false` and the refresh indicator goes away
+    /// before the sync has started.
+    ///
+    /// The caller is parked as a waiter rather than awaiting `performBackgroundSync`
+    /// directly, for two reasons. A caller that arrives mid-sync has nothing of its own to
+    /// await, yet must still return when that sync ends. And SwiftUI cancels a
+    /// `.refreshable` task when its view goes away; the sync is shared with launch,
+    /// activation and background refresh, so it must not be cancelled along with one
+    /// caller. It therefore always runs in its own unstructured task.
+    ///
+    /// - Parameter policy: `.userInitiated` for pull to refresh. Joining a running pass that
+    ///   does not cover it queues a full pass after it, and this call waits for that too.
+    @MainActor
+    func syncAndWait(policy: SyncPolicy = .userInitiated) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            // Registered before anything can suspend. Whichever sync next releases the flag
+            // resumes this waiter, whether that is the task started below or a sync already
+            // in flight that turns the task below away at the overlap guard.
+            syncWaiters.append(continuation)
+            if isSyncInProgress {
+                queueFullSyncIfNotCovered(policy: policy, onlyFeedIDs: nil)
+            } else if let scheduled = scheduledStartPolicy {
+                // A task is about to start; a second caller in the same main-actor turn finds
+                // the flag still unclaimed and would otherwise start a task of its own.
+                if policy == .userInitiated && scheduled != .userInitiated {
+                    scheduledStartPolicy = .userInitiated
+                }
+            } else {
+                scheduledStartPolicy = policy
+                Task {
+                    let start = self.scheduledStartPolicy ?? policy
+                    self.scheduledStartPolicy = nil
+                    await self.performBackgroundSync(policy: start)
+                }
+            }
+        }
+    }
+
+    // MARK: - Launch and activation
+
+    /// The one trigger for "sync because the content may be stale". Launch and every later
+    /// activation come through here, so they share one pass and cannot double up.
+    ///
+    /// There is no global staleness gate by default: an `.automatic` pass asks `SyncPlanner`
+    /// which feeds are due, and when none are it issues no requests at all. The old two-hour
+    /// gate (`FeedManager.needsSync()`) was all-or-nothing — inside it nothing synced, past it
+    /// every feed did.
+    ///
+    /// - Returns: the task that will run the sync and finishes when it has, or `nil` when
+    ///   this call started nothing — the gate is closed, or a sync is already running.
+    ///   A call that lands while an earlier one is still pending gets that same task back.
+    /// - Parameters:
+    ///   - policy: `.automatic` for activations; the launch passes `TodayApp.launchSyncPolicy()`.
+    ///   - needsSync: an optional extra gate, for tests and the stale-store harness.
+    ///   - launchDelay: applied to the first activation only, where the first frame and its
+    ///     `@Query` fetches are still in progress. Returning to a running app has no first
+    ///     frame to protect.
+    ///   - prerequisite: work that must finish before the sync reads the store.
+    @discardableResult
+    @MainActor
+    func syncIfStale(
+        policy: SyncPolicy = .automatic,
+        needsSync: @MainActor () -> Bool = { true },
+        launchDelay: Duration = .milliseconds(1500),
+        after prerequisite: (@Sendable () async -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        // The first activation is the cold launch whether or not it ends up syncing.
+        let isFirstActivation = !hasHandledFirstActivation
+        hasHandledFirstActivation = true
+
+        // On a cold launch `onAppear` and the scene becoming active arrive together, and the
+        // first of them is still sitting in its delay with the flag unclaimed. Hand the
+        // second the same task rather than a sync of its own.
+        if let pendingStaleSync { return pendingStaleSync }
+
+        guard !isSyncInProgress, needsSync() else { return nil }
+
+        let task = Task(priority: .utility) { [weak self] in
+            await prerequisite?()
+            if isFirstActivation {
+                try? await Task.sleep(for: launchDelay)
+            }
+            await self?.syncAndWait(policy: policy)
+            self?.pendingStaleSync = nil
+        }
+        pendingStaleSync = task
+        return task
     }
 }
 

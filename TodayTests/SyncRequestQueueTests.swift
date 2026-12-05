@@ -74,6 +74,26 @@ final class SyncRequestQueueTests: XCTestCase {
         XCTAssertNotNil(fresh.lastFetched, "the fresh feed was fetched by the queued full pass")
     }
 
+    /// The same, through `syncAndWait` — what pull to refresh actually calls. It must not
+    /// return when the automatic pass ends, but when the full pass it queued has.
+    func testSyncAndWaitDuringAnAutomaticPassWaitsForTheQueuedFullPass() async throws {
+        let freshURL = "https://fresh.example.com/rss.xml"
+        let dueURL = "https://due.example.com/rss.xml"
+        try addFeed(url: freshURL, delay: 0, lastAttempt: Date())
+        try addFeed(url: dueURL, delay: 1, lastAttempt: nil)
+
+        let manager = manager!
+        let automatic = Task { await manager.performBackgroundSync(policy: .automatic) }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(manager.isSyncInProgress)
+
+        await manager.syncAndWait()
+
+        XCTAssertNotNil(try fetch(freshURL).lastFetched, "returned before the queued full pass ran")
+        XCTAssertFalse(manager.isSyncInProgress)
+        _ = await automatic.value
+    }
+
     /// Activation while an automatic pass runs (scenePhase fires on every return) must not
     /// queue anything — the running pass already covers what is due.
     func testRepeatedAutomaticRequestsDoNotQueue() async throws {

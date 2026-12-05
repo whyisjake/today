@@ -44,8 +44,9 @@ enum FeedFetchResult {
 class FeedManager: ObservableObject {
     private let modelContext: ModelContext
 
-    // UserDefaults key for persistent last sync tracking
-    private static let lastGlobalSyncKey = "com.today.lastGlobalSyncDate"
+    /// UserDefaults key for persistent last sync tracking. `nonisolated` so the off-main
+    /// sync pipeline can write it.
+    nonisolated static let lastGlobalSyncKey = "com.today.lastGlobalSyncDate"
     
     // Global sync state to prevent concurrent syncs across multiple FeedManager instances
     // MainActor-isolated to ensure thread-safe access

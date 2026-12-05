@@ -35,12 +35,22 @@ import Foundation
 extension String {
     /// Apply typographic improvements: convert straight quotes to curly quotes,
     /// dashes to em/en dashes, and other text beautification
-    func texturize() -> String {
+    ///
+    /// `nonisolated` for the same reason as `Texturizer`: the sync pipeline calls this from
+    /// inside the parsers, off the main actor.
+    nonisolated func texturize() -> String {
         return Texturizer.texturize(self)
     }
 }
 
-class Texturizer {
+/// `nonisolated` at type level. This module builds with
+/// `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor`, so an unannotated `Texturizer` was main-actor
+/// isolated and every `texturize` call made during a sync ran on the main thread — the
+/// dominant cost in the catch-up baseline.
+///
+/// Safe to call from several threads at once: every static below is an immutable `let` of a
+/// value type, and each call builds its own regular expressions and working strings.
+nonisolated class Texturizer {
     // Unicode characters for smart quotes and other symbols
     private static let openingQuote = "\u{201C}"        // "
     private static let closingQuote = "\u{201D}"        // "
@@ -65,6 +75,8 @@ class Texturizer {
 
     /// Main texturize function
     static func texturize(_ text: String) -> String {
+        SyncIsolation.assertOffMainDuringSync(.texturizer)
+
         // Return early if empty
         if text.isEmpty {
             return text

@@ -9,13 +9,16 @@ import Foundation
 import os
 
 /// Response from a conditional HTTP fetch
-struct ConditionalHTTPResponse: Sendable {
+nonisolated struct ConditionalHTTPResponse: Sendable {
     let data: Data?
     let wasModified: Bool
     let lastModified: String?
     let etag: String?
     let finalURL: URL?
     let hadPermanentRedirect: Bool
+    /// The HTTP status, or nil for a non-HTTP response. The fetch does not throw on an error
+    /// status; callers decide, since some error bodies are still worth reading.
+    var statusCode: Int? = nil
 }
 
 /// Observes redirects for a single request so permanent ones can be told apart from
@@ -28,7 +31,7 @@ struct ConditionalHTTPResponse: Sendable {
 ///
 /// Attached per task rather than to the session, so nothing long-lived is retained by the
 /// session — session-wide delegates were the source of an earlier crash.
-private final class RedirectObserver: NSObject, URLSessionTaskDelegate {
+nonisolated private final class RedirectObserver: NSObject, URLSessionTaskDelegate {
     // OSAllocatedUnfairLock rather than NSLock: the delegate callback is async, and
     // NSLock's lock()/unlock() are unavailable from async contexts.
     private let permanent = OSAllocatedUnfairLock(initialState: false)
@@ -84,7 +87,14 @@ enum HTTPError: LocalizedError {
 }
 
 /// Helper for making conditional HTTP requests
-enum ConditionalHTTPClient {
+///
+/// `nonisolated` at type level: this module defaults to the main actor, so without it
+/// `conditionalFetch` was main-actor isolated and every feed request from the `@concurrent`
+/// sync pipeline hopped to the main thread to build its request and again to read the
+/// response. Annotating the type rather than each member also covers `defaultSession` and
+/// anything added later. `conditionalFetch` now runs on its caller's executor: the global
+/// executor from the pipeline, the main actor from `FeedManager`.
+nonisolated enum ConditionalHTTPClient {
 
     /// How long a single feed request may take before it is abandoned.
     ///
@@ -187,7 +197,8 @@ enum ConditionalHTTPClient {
                 lastModified: lastModified, // Keep existing values
                 etag: etag,
                 finalURL: finalURL,
-                hadPermanentRedirect: hadPermanentRedirect
+                hadPermanentRedirect: hadPermanentRedirect,
+                statusCode: httpResponse.statusCode
             )
         }
 
@@ -224,7 +235,8 @@ enum ConditionalHTTPClient {
             lastModified: newLastModified,
             etag: newEtag,
             finalURL: finalURL,
-            hadPermanentRedirect: hadPermanentRedirect
+            hadPermanentRedirect: hadPermanentRedirect,
+            statusCode: httpResponse.statusCode
         )
     }
 }

@@ -24,8 +24,8 @@ final class Feed {
     var httpLastModified: String?  // Server's Last-Modified header value
     var httpEtag: String?          // Server's ETag header value
 
-    // Sync health. No UI reads these yet; they exist so a persistently broken feed is
-    // diagnosable instead of just being silently absent from every sync's results.
+    // Sync health, shown in the feed list. A feed that keeps failing is tried less often;
+    // see `SyncPlanner.backoff`.
     // Optional so existing stores migrate without a default.
     var lastSyncError: String?
     var consecutiveSyncFailureCount: Int?

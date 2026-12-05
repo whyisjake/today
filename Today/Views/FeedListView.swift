@@ -395,19 +395,44 @@ struct FeedListView: View {
                 }
             }
 
-            if feed.isNotResponding {
-                Label(feed.lastSyncError ?? "Not responding", systemImage: "exclamationmark.triangle")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            }
+            feedHealthLine(for: feed)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Shown only for a feed whose last sync failed: the error and, once it is in the Not
+    /// Responding group, when automatic sync will next try it (`SyncPlanner`'s backoff).
+    @ViewBuilder
+    private func feedHealthLine(for feed: Feed) -> some View {
+        let failures = feed.consecutiveSyncFailureCount ?? 0
+        if failures > 0 {
+            let error = feed.lastSyncError ?? "Not responding"
+            Group {
+                if feed.isNotResponding, let next = nextAutomaticAttempt(for: feed, failures: failures) {
+                    Label("\(error). Next try \(next, style: .relative).", systemImage: "exclamationmark.triangle")
+                } else {
+                    Text("Last sync failed (\(error)).")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.orange)
+            .lineLimit(2)
+            .accessibilityLabel(Text("Sync problem: \(error)"))
+        }
+    }
+
+    /// When an automatic pass will next fetch this feed. Nil if it has never been tried, or
+    /// the time has already passed (it goes in the next pass).
+    private func nextAutomaticAttempt(for feed: Feed, failures: Int) -> Date? {
+        guard let last = feed.lastSyncAttempt else { return nil }
+        let wait = max(SyncPolicy.freshnessTarget, SyncPlanner.backoff(afterFailures: failures))
+        let next = last.addingTimeInterval(wait)
+        return next > Date() ? next : nil
+    }
+
     @ViewBuilder
     private func feedContextMenu(for feed: Feed) -> some View {
-        if feed.isNotResponding {
+        if (feed.consecutiveSyncFailureCount ?? 0) > 0 {
             retryButton(for: feed)
         }
 
@@ -445,7 +470,7 @@ struct FeedListView: View {
         }
     }
 
-    /// Fetch one not-responding feed now, ignoring its backoff. Disabled while any sync runs,
+    /// Fetch one failing feed now, ignoring its backoff. Disabled while any sync runs,
     /// since the sync manager runs one pass at a time and would skip this request.
     private func retryButton(for feed: Feed) -> some View {
         Button {

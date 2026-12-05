@@ -115,9 +115,13 @@ class OPMLSubscriptionManager: ObservableObject {
     }
 
     // MARK: - Off-main stages
+    //
+    // The value types below are `nonisolated` because the stages that build and read them
+    // are. Left to the module default they are main-actor isolated, which makes their
+    // initialisers, computed properties and `Equatable` conformance main-actor too.
 
     /// Sendable snapshot of a subscription, so the fetch/parse stage needs no model access.
-    struct SubscriptionSnapshot: Sendable {
+    nonisolated struct SubscriptionSnapshot: Sendable {
         let url: String
         let title: String
         let defaultCategory: String
@@ -126,7 +130,7 @@ class OPMLSubscriptionManager: ObservableObject {
     }
 
     /// Result of the off-main fetch and parse.
-    struct FetchedOPML: Sendable {
+    nonisolated struct FetchedOPML: Sendable {
         let wasModified: Bool
         let feeds: [OPMLParser.ParsedFeed]
         let opmlTitle: String?
@@ -135,7 +139,7 @@ class OPMLSubscriptionManager: ObservableObject {
     }
 
     /// Sendable snapshot of a feed this subscription manages.
-    struct ManagedFeedSnapshot: Sendable {
+    nonisolated struct ManagedFeedSnapshot: Sendable {
         let id: PersistentIdentifier
         let url: String
         let sourceURL: String?
@@ -151,7 +155,7 @@ class OPMLSubscriptionManager: ObservableObject {
     /// What a sync should change. Computed without touching the model graph so it can be
     /// unit-tested directly — this code has produced duplicate feeds before, which is why
     /// `DatabaseMigration.deduplicateFeeds` exists.
-    struct OPMLDiff: Sendable, Equatable {
+    nonisolated struct OPMLDiff: Sendable, Equatable {
         var feedsToAdd: [OPMLParser.ParsedFeed] = []
         var feedIDsToDeactivate: [PersistentIdentifier] = []
         /// Managed feeds still present in the remote OPML. They are reactivated in case an
@@ -165,13 +169,27 @@ class OPMLSubscriptionManager: ObservableObject {
     /// thread — `@concurrent` rather than plain `nonisolated` because this module builds with
     /// SWIFT_APPROACHABLE_CONCURRENCY, under which a `nonisolated async` function would run
     /// on the caller's executor (here, the main actor).
+    /// - Parameter session: injected by tests; production uses the timeout-configured default.
     @concurrent nonisolated static func fetchAndParse(
-        _ snapshot: SubscriptionSnapshot
+        _ snapshot: SubscriptionSnapshot,
+        session: URLSession = ConditionalHTTPClient.defaultSession
     ) async throws -> FetchedOPML {
         #if DEBUG
         assert(!Thread.isMainThread, "OPML fetch/parse must not run on the main thread")
         #endif
 
+        // Mark the fetch and parse as sync work, so `OPMLParser` asserts from inside the
+        // parse that it has not been pulled back onto the main actor.
+        return try await SyncIsolation.$isSyncPipeline.withValue(true) {
+            try await fetchAndParseMarked(snapshot, session: session)
+        }
+    }
+
+    /// The body of `fetchAndParse`, run with the sync marker set.
+    @concurrent nonisolated private static func fetchAndParseMarked(
+        _ snapshot: SubscriptionSnapshot,
+        session: URLSession
+    ) async throws -> FetchedOPML {
         guard let opmlURL = SafeURL.webOpenable(snapshot.url) else {
             throw NSError(domain: "OPMLSubscription", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Invalid OPML URL"
@@ -182,7 +200,8 @@ class OPMLSubscriptionManager: ObservableObject {
             url: opmlURL,
             lastModified: snapshot.httpLastModified,
             etag: snapshot.httpEtag,
-            additionalHeaders: ["Accept": "application/xml, text/xml, text/x-opml, */*;q=0.1"]
+            additionalHeaders: ["Accept": "application/xml, text/xml, text/x-opml, */*;q=0.1"],
+            session: session
         )
 
         guard response.wasModified, let data = response.data else {

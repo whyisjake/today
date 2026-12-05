@@ -6,7 +6,7 @@
 //  expired part-way through, so what happens on cancellation decides whether background
 //  refresh does anything useful at all. Before these fixes an expired pass:
 //
-//  - threw away every feed it had already fetched (insertion stopped before the first one),
+//  - threw away every feed it had already fetched (now each is saved as it lands),
 //  - still recorded a successful global sync, suppressing the launch sync for two hours,
 //  - charged a failure to every feed still in flight (URLError.cancelled), and
 //  - reported `setTaskCompleted(success: true)` to iOS.
@@ -23,7 +23,7 @@ final class BackgroundSyncCancellationTests: XCTestCase {
 
     private var mockSession: URLSession!
     private var container: ModelContainer!
-    private let syncDateKey = "com.today.lastGlobalSyncDate"
+    private let syncDateKey = FeedManager.lastGlobalSyncKey
 
     private static let rssBody = """
     <?xml version="1.0"?>
@@ -116,38 +116,6 @@ final class BackgroundSyncCancellationTests: XCTestCase {
         XCTAssertNotNil(UserDefaults.standard.object(forKey: syncDateKey))
     }
 
-    // MARK: - Insertion grace period
-
-    func testInsertionContinuesWithinTheGracePeriodAfterCancellation() async throws {
-        let parsed = try parsedResults(feedCount: 3)
-        let container = container!
-
-        let committed = await Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            return await BackgroundFeedSync.insertArticlesInChunks(
-                parsedResults: parsed, container: container, cancellationGrace: 5
-            )
-        }.value
-
-        XCTAssertEqual(committed, 3)
-        XCTAssertEqual(try articleCount(), 6)
-    }
-
-    func testInsertionStopsOnceTheGracePeriodHasElapsed() async throws {
-        let parsed = try parsedResults(feedCount: 3)
-        let container = container!
-
-        let committed = await Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            return await BackgroundFeedSync.insertArticlesInChunks(
-                parsedResults: parsed, container: container, cancellationGrace: 0
-            )
-        }.value
-
-        XCTAssertEqual(committed, 0)
-        XCTAssertEqual(try articleCount(), 0)
-    }
-
     // MARK: - BGTask completion reporting
 
     func testTaskCompletionReflectsWhatThePassDid() {
@@ -208,22 +176,5 @@ final class BackgroundSyncCancellationTests: XCTestCase {
 
     private func articleCount() throws -> Int {
         try ModelContext(container).fetchCount(FetchDescriptor<Article>())
-    }
-
-    /// Parsed results for `feedCount` feeds, two articles each, ready to insert.
-    private func parsedResults(feedCount: Int) throws -> [ParsedFeedData] {
-        let parser = RSSParser()
-        XCTAssertTrue(parser.parse(data: Data(Self.rssBody.utf8)))
-        return try (0..<feedCount).map { index in
-            let feed = try makeFeed(url: "https://feed\(index).example.com/rss.xml")
-            return ParsedFeedData(
-                feedID: feed.persistentModelID,
-                articles: parser.articles,
-                wasModified: true,
-                newLastModified: nil,
-                newEtag: nil,
-                finalURL: nil
-            )
-        }
     }
 }

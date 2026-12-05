@@ -19,13 +19,14 @@ import Foundation
 import SwiftData
 
 /// How a sync pass behaves. Chosen by whoever starts the pass.
-struct SyncPolicy: Sendable, Equatable {
+nonisolated struct SyncPolicy: Sendable, Equatable {
     /// For logs and signposts.
     var name: String
     /// A feed attempted more recently than this is skipped. Zero fetches everything.
     var freshnessInterval: TimeInterval
-    /// Whether failing feeds are retried less often.
-    var appliesBackoff: Bool
+    /// Failing feeds are retried less often once they have failed this many times in a row.
+    /// Nil: never — every feed in the pass is fetched regardless of its failures.
+    var backoffAfterFailures: Int?
     /// Stop starting new requests this long after the pass begins. Nil: no limit.
     var deadline: TimeInterval?
     /// Use the short-timeout session, so one slow feed cannot eat a background grant.
@@ -39,12 +40,21 @@ struct SyncPolicy: Sendable, Equatable {
     /// Feeds are refreshed at most this often by automatic passes. The user's target.
     nonisolated static let freshnessTarget: TimeInterval = 30 * 60
 
-    /// Pull to refresh, the Sync button, the Mac menu item: fetch everything, now.
+    /// Consecutive failures after which even a user-initiated pass leaves a feed to its
+    /// backoff. A feed that has failed this often is usually dead rather than briefly down —
+    /// Reddit refusing a subreddit is the case that prompted it — and without this, every pull
+    /// to refresh spent a request (or a full timeout) on each one. One or two failures are
+    /// still retried at once, so a blip clears on the next pull. "Retry Now" (`.retry`)
+    /// always fetches.
+    nonisolated static let userBackoffThreshold = 3
+
+    /// Pull to refresh, the Sync button, the Mac menu item: fetch everything now, except feeds
+    /// that keep failing and are still inside their backoff.
     /// Also the default for `syncAllFeeds`, so tests and legacy callers keep full-sync behaviour.
     nonisolated static let userInitiated = SyncPolicy(
         name: "user-initiated",
         freshnessInterval: 0,
-        appliesBackoff: false,
+        backoffAfterFailures: userBackoffThreshold,
         deadline: nil,
         usesShortTimeouts: false,
         timeoutsCountAsFailures: true,
@@ -56,7 +66,7 @@ struct SyncPolicy: Sendable, Equatable {
     nonisolated static let automatic = SyncPolicy(
         name: "automatic",
         freshnessInterval: freshnessTarget,
-        appliesBackoff: true,
+        backoffAfterFailures: 1,
         deadline: nil,
         usesShortTimeouts: false,
         timeoutsCountAsFailures: true,
@@ -68,23 +78,34 @@ struct SyncPolicy: Sendable, Equatable {
     nonisolated static let backgroundRefresh = SyncPolicy(
         name: "background-refresh",
         freshnessInterval: freshnessTarget,
-        appliesBackoff: true,
+        backoffAfterFailures: 1,
         deadline: 20,
         usesShortTimeouts: true,
         timeoutsCountAsFailures: false,
         runsOPML: false
     )
+
+    /// "Retry Now" on a feed in the Feeds list: fetch it whatever its backoff says.
+    nonisolated static let retry = SyncPolicy(
+        name: "retry",
+        freshnessInterval: 0,
+        backoffAfterFailures: nil,
+        deadline: nil,
+        usesShortTimeouts: false,
+        timeoutsCountAsFailures: true,
+        runsOPML: false
+    )
 }
 
 /// The planner's view of one feed: Sendable values only, read once from a background context.
-struct FeedSyncSnapshot: Sendable {
+nonisolated struct FeedSyncSnapshot: Sendable {
     let request: FeedFetchRequest
     /// Last time this feed was fetched, successfully or not.
     let lastAttempt: Date?
     let consecutiveFailures: Int
 }
 
-enum SyncPlanner {
+nonisolated enum SyncPlanner {
 
     /// Retry delay after `failures` consecutive failures: 15 min doubling, capped at a day.
     /// Never shorter than the policy's freshness interval (applied by the caller).
@@ -100,7 +121,7 @@ enum SyncPlanner {
     nonisolated static func nextDue(_ feed: FeedSyncSnapshot, policy: SyncPolicy) -> Date? {
         guard let last = feed.lastAttempt else { return nil }
         var wait = policy.freshnessInterval
-        if policy.appliesBackoff {
+        if let threshold = policy.backoffAfterFailures, feed.consecutiveFailures >= threshold {
             wait = max(wait, backoff(afterFailures: feed.consecutiveFailures))
         }
         return last.addingTimeInterval(wait)

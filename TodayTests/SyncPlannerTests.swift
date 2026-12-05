@@ -78,9 +78,24 @@ final class SyncPlannerTests: XCTestCase {
             ["waited-out"]
         )
         XCTAssertEqual(
-            SyncPlanner.select([backedOff, waitedOut], policy: .userInitiated, now: now).count, 2,
-            "a manual sync always retries broken feeds"
+            SyncPlanner.select([backedOff, waitedOut], policy: .userInitiated, now: now).map(\.request.url),
+            ["waited-out"],
+            "at the threshold, pull to refresh leaves a feed to its backoff too"
         )
+        XCTAssertEqual(
+            SyncPlanner.select([backedOff, waitedOut], policy: .retry, now: now).count, 2,
+            "Retry Now always fetches"
+        )
+    }
+
+    /// One or two failures are usually a blip: pull to refresh retries them at once, while
+    /// automatic passes already back off.
+    func testPullToRefreshRetriesFeedsBelowTheThreshold() throws {
+        let blip = try snapshot(
+            "blip", attemptedAgo: 60, failures: SyncPolicy.userBackoffThreshold - 1
+        )
+        XCTAssertEqual(SyncPlanner.select([blip], policy: .userInitiated, now: now).count, 1)
+        XCTAssertTrue(SyncPlanner.select([blip], policy: .automatic, now: now).isEmpty)
     }
 
     func testBackoffDoublesAndCapsAtADay() {

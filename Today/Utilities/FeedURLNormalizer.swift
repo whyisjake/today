@@ -17,7 +17,10 @@
 
 import Foundation
 
-enum FeedURLNormalizer {
+/// `nonisolated` at type level so `httpOnlyDomains` is covered along with the functions. It was
+/// left main-actor isolated by the module default while `upgradingScheme` read it from the
+/// OPML diff, off the main actor.
+nonisolated enum FeedURLNormalizer {
 
     /// Domains known not to support HTTPS. They have ATS exceptions in Info.plist, so they must
     /// keep their `http://` scheme rather than being upgraded.
@@ -39,7 +42,7 @@ enum FeedURLNormalizer {
     }
 
     /// `http://` → `https://` — most servers support it and ATS blocks plain HTTP.
-    nonisolated static func upgradingScheme(_ url: String) -> String {
+    static func upgradingScheme(_ url: String) -> String {
         guard url.lowercased().hasPrefix("http://") else { return url }
 
         let host = URL(string: url)?.host?.lowercased() ?? ""

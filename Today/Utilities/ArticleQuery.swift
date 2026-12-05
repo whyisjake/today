@@ -19,6 +19,12 @@
 //    displayed list and the unread/favourite counts, which are computed over the window
 //    *before* those filters are applied — matching TodayView today.
 //
+//  The exception is the window resolver and the newer-articles probe further down. Both
+//  are `fetchLimit` 1, so a Swift-side alt filter would be applied to the one row the
+//  limit happened to keep. They carry alt visibility in the predicate instead, using the
+//  two forms PredicateCapabilityProbeTests proves equal to the Swift filter for the stored
+//  spellings "Alt" and "alt".
+//
 //  Filter order does not matter for correctness: every filter is conjunctive, so the
 //  resulting set is the same regardless of which side of the boundary each one lands on.
 //  ArticleQueryTests pins that against the pre-change behaviour.
@@ -122,7 +128,7 @@ enum ArticleQuery {
         now: Date = .now,
         calendar: Calendar = .current
     ) -> FetchDescriptor<Article> {
-        let lowerBound = calendar.date(byAdding: .day, value: -(daysBack + marginDays), to: now) ?? now
+        let lowerBound = rollingCutoff(daysBack: daysBack + marginDays, now: now, calendar: calendar)
         var descriptor = FetchDescriptor<Article>(
             predicate: #Predicate { $0.publishedDate >= lowerBound },
             sortBy: [SortDescriptor(\Article.publishedDate, order: .reverse)]
@@ -132,6 +138,247 @@ enum ArticleQuery {
         return descriptor
     }
 
+    // MARK: - Window resolution
+
+    /// What a list should show, decided from the newest visible article.
+    enum WindowResolution: Equatable {
+        /// The newest visible article is inside the surface's normal window.
+        case today
+        /// The normal window is empty. `anchor` is the newest visible article's
+        /// `publishedDate` and `dayStart` is the start of its day: together they are the
+        /// bounds `boundedWindowDescriptor` takes for the "Latest from <date>" list.
+        case fallback(anchor: Date, dayStart: Date)
+        /// No visible article exists at or before the upper bound.
+        case empty
+    }
+
+    /// How many rows the resolver will step past when the Swift visibility check rejects
+    /// what the predicate returned. That only happens for an Alt category stored in a
+    /// casing other than "Alt" or "alt", so a small number is enough to get past a stray
+    /// row without turning one fetch into an unbounded walk.
+    static let resolverRetryLimit = 8
+
+    /// Decides which window a surface should show.
+    ///
+    /// - Parameters:
+    ///   - windowStart: lower bound of the surface's normal window (`cutoff(daysToLoad:)`
+    ///     for the Today list, the rolling cutoff for the sidebar). The newest visible
+    ///     article at or after it means `.today`.
+    ///   - now: reference date. Articles dated after it are ignored, so a feed that
+    ///     publishes a 2031 date cannot become the anchor.
+    ///   - before: exclusive upper bound, for Load Previous. Pass the current fallback's
+    ///     `dayStart` to get the previous day that has visible articles. With a bound the
+    ///     result is never `.today`.
+    ///
+    /// "Visible" means selection and alt visibility only. Hide-read, favourites-only and
+    /// search are deliberately not consulted: they keep their own empty states.
+    ///
+    /// Runs on the calling context. One `fetchLimit` 1 fetch, measured at 4 to 5 ms on a
+    /// 9,651-article store with no indexes (docs/performance-baseline.md).
+    static func resolveWindow(
+        in context: ModelContext,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        windowStart: Date,
+        now: Date = .now,
+        before: Date? = nil,
+        calendar: Calendar = .current
+    ) -> WindowResolution {
+        let through = before.map { min(justBefore($0), now) } ?? now
+        guard let anchor = newestVisibleDate(
+            in: context, selection: selection, altVisible: altVisible, through: through
+        ) else {
+            return .empty
+        }
+        if before == nil && anchor >= windowStart {
+            return .today
+        }
+        return .fallback(anchor: anchor, dayStart: calendar.startOfDay(for: anchor))
+    }
+
+    /// `publishedDate` of the newest visible article dated at or before `through`.
+    static func newestVisibleDate(
+        in context: ModelContext,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        through: Date
+    ) -> Date? {
+        // Every article in a category shares its alt-ness, so a selection that contradicts
+        // the alt setting has nothing visible and needs no fetch.
+        if case .category(let category) = selection, isAltCategory(category) != altVisible {
+            return nil
+        }
+
+        var upperBound = through
+        for _ in 0..<resolverRetryLimit {
+            let descriptor = newestVisibleDescriptor(
+                selection: selection, altVisible: altVisible, through: upperBound
+            )
+            guard let candidate = try? context.fetch(descriptor).first else { return nil }
+            if isVisible(candidate, selection: selection, altVisible: altVisible) {
+                return candidate.publishedDate
+            }
+            upperBound = justBefore(candidate.publishedDate)
+        }
+        return nil
+    }
+
+    /// The resolver's fetch: the single newest visible article dated at or before `through`.
+    static func newestVisibleDescriptor(
+        selection: ArticleSelection,
+        altVisible: Bool,
+        through: Date
+    ) -> FetchDescriptor<Article> {
+        singleVisibleRowDescriptor(
+            selection: selection, altVisible: altVisible, after: .distantPast, through: through
+        )
+    }
+
+    /// Whether a visible article newer than the fallback list exists, for the
+    /// "New articles" control. Returns at most one row.
+    ///
+    /// Carries the same visibility predicate as the resolver, so a hidden row cannot raise
+    /// the control, and the same `now` bound, so a future-dated row cannot either: the
+    /// resolver would ignore it and the control would come straight back.
+    static func newerArticlesProbeDescriptor(
+        after anchor: Date,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        now: Date = .now
+    ) -> FetchDescriptor<Article> {
+        singleVisibleRowDescriptor(
+            selection: selection, altVisible: altVisible, after: anchor, through: now
+        )
+    }
+
+    /// The list behind "Latest from <date>": every article from `lowerBound` through
+    /// `upperBound`, both inclusive.
+    ///
+    /// The upper bound is what holds the list still during a catch-up sync: articles
+    /// dated after the anchor fall outside the query. One dated inside the bounds still
+    /// inserts live, which is accepted.
+    ///
+    /// Selection is handled exactly as in `windowDescriptor`, including podcasts ignoring
+    /// the date bounds, and alt/read/favourite/search stay in Swift for the same reasons.
+    static func boundedWindowDescriptor(
+        from lowerBound: Date,
+        through upperBound: Date,
+        selection: ArticleSelection,
+        limit: Int = defaultFetchLimit
+    ) -> FetchDescriptor<Article> {
+        let sort = [SortDescriptor(\Article.publishedDate, order: .reverse)]
+        var descriptor: FetchDescriptor<Article>
+
+        switch selection {
+        case .podcasts:
+            descriptor = FetchDescriptor(
+                predicate: #Predicate { $0.audioUrl != nil },
+                sortBy: sort
+            )
+
+        case .category(let category):
+            descriptor = FetchDescriptor(
+                predicate: #Predicate {
+                    $0.publishedDate >= lowerBound && $0.publishedDate <= upperBound
+                        && $0.feed?.category == category
+                },
+                sortBy: sort
+            )
+
+        case .all:
+            descriptor = FetchDescriptor(
+                predicate: #Predicate {
+                    $0.publishedDate >= lowerBound && $0.publishedDate <= upperBound
+                },
+                sortBy: sort
+            )
+        }
+
+        descriptor.fetchLimit = limit
+        descriptor.relationshipKeyPathsForPrefetching = [\.feed]
+        return descriptor
+    }
+
+    /// Newest single article with `after < publishedDate <= through` that is visible for
+    /// the selection and alt setting.
+    private static func singleVisibleRowDescriptor(
+        selection: ArticleSelection,
+        altVisible: Bool,
+        after: Date,
+        through: Date
+    ) -> FetchDescriptor<Article> {
+        var descriptor = FetchDescriptor<Article>(
+            predicate: visiblePredicate(
+                selection: selection, altVisible: altVisible, after: after, through: through
+            ),
+            sortBy: [SortDescriptor(\Article.publishedDate, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        descriptor.relationshipKeyPathsForPrefetching = [\.feed]
+        return descriptor
+    }
+
+    /// Visibility as a predicate, for the fetches that cannot filter in Swift.
+    ///
+    /// Alt hidden admits a nil feed explicitly: in SQL `NULL != 'Alt'` is NULL, not true,
+    /// so the plain inequality would drop feed-less articles that the Swift filter shows.
+    /// Alt shown is a disjunction over the stored spellings and excludes a nil feed, as
+    /// the Swift filter does.
+    private static func visiblePredicate(
+        selection: ArticleSelection,
+        altVisible: Bool,
+        after: Date,
+        through: Date
+    ) -> Predicate<Article> {
+        switch (selection, altVisible) {
+        case (.category(let category), _):
+            // A category on the wrong side of the alt setting has nothing visible. An
+            // empty date range says so without a constant-false predicate.
+            let lower = isAltCategory(category) == altVisible ? after : through
+            return #Predicate {
+                $0.publishedDate > lower && $0.publishedDate <= through
+                    && $0.feed?.category == category
+            }
+
+        case (.all, false):
+            return #Predicate {
+                $0.publishedDate > after && $0.publishedDate <= through
+                    && ($0.feed == nil || ($0.feed?.category != "Alt" && $0.feed?.category != "alt"))
+            }
+
+        case (.all, true):
+            return #Predicate {
+                $0.publishedDate > after && $0.publishedDate <= through
+                    && ($0.feed?.category == "Alt" || $0.feed?.category == "alt")
+            }
+
+        case (.podcasts, false):
+            return #Predicate {
+                $0.publishedDate > after && $0.publishedDate <= through
+                    && $0.audioUrl != nil
+                    && ($0.feed == nil || ($0.feed?.category != "Alt" && $0.feed?.category != "alt"))
+            }
+
+        case (.podcasts, true):
+            return #Predicate {
+                $0.publishedDate > after && $0.publishedDate <= through
+                    && $0.audioUrl != nil
+                    && ($0.feed?.category == "Alt" || $0.feed?.category == "alt")
+            }
+        }
+    }
+
+    /// Whether a feed category is the Alt one, in any casing.
+    static func isAltCategory(_ category: String) -> Bool {
+        category.lowercased() == "alt"
+    }
+
+    /// The largest date strictly earlier than `date`, turning an exclusive upper bound
+    /// into the inclusive one the predicates use.
+    private static func justBefore(_ date: Date) -> Date {
+        Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.nextDown)
+    }
+
     /// The exact rolling-window test, evaluated fresh so it does not drift.
     static func isWithinRollingWindow(
         _ article: Article,
@@ -139,8 +386,13 @@ enum ArticleQuery {
         now: Date = .now,
         calendar: Calendar = .current
     ) -> Bool {
-        let cutoff = calendar.date(byAdding: .day, value: -daysBack, to: now) ?? now
-        return article.publishedDate >= cutoff
+        article.publishedDate >= rollingCutoff(daysBack: daysBack, now: now, calendar: calendar)
+    }
+
+    /// Exactly `daysBack` days before `now`, with no rounding to midnight: the lower bound
+    /// of a rolling window.
+    static func rollingCutoff(daysBack: Int, now: Date, calendar: Calendar = .current) -> Date {
+        calendar.date(byAdding: .day, value: -daysBack, to: now) ?? now
     }
 
     /// Store-wide totals excluding alt-category articles, counted exactly.
@@ -159,7 +411,7 @@ enum ArticleQuery {
         )) ?? 0
 
         let feeds = (try? context.fetch(FetchDescriptor<Feed>())) ?? []
-        let altFeedIDs = feeds.filter { $0.category.lowercased() == "alt" }.map(\.id)
+        let altFeedIDs = feeds.filter { isAltCategory($0.category) }.map(\.id)
 
         var altTotal = 0
         var altUnread = 0
@@ -173,6 +425,14 @@ enum ArticleQuery {
         }
 
         return (max(total - altTotal, 0), max(unread - altUnread, 0))
+    }
+
+    /// Whether the store holds any article at all, visible or not. One `fetchLimit` 1
+    /// fetch rather than a count over the whole table.
+    static func storeHasArticles(in context: ModelContext) -> Bool {
+        var descriptor = FetchDescriptor<Article>()
+        descriptor.fetchLimit = 1
+        return !((try? context.fetch(descriptor)) ?? []).isEmpty
     }
 
     /// Count-only descriptor for the store-wide totals.
@@ -193,7 +453,7 @@ enum ArticleQuery {
     /// Mirrors TodayView exactly, including the asymmetry for articles with no feed:
     /// included when alt is hidden (`nil != "alt"`), excluded when alt is shown.
     static func matchesAltVisibility(_ article: Article, altVisible: Bool) -> Bool {
-        let isAlt = article.feed?.category.lowercased() == "alt"
+        let isAlt = article.feed.map { isAltCategory($0.category) } ?? false
         return altVisible ? isAlt : !isAlt
     }
 
@@ -210,6 +470,17 @@ enum ArticleQuery {
         }
     }
 
+    /// Visible for the selection and the alt setting: the scope the window resolver, the
+    /// probe and the list all share, before hide-read, favourites-only and search.
+    static func isVisible(
+        _ article: Article,
+        selection: ArticleSelection,
+        altVisible: Bool
+    ) -> Bool {
+        matchesAltVisibility(article, altVisible: altVisible)
+            && matchesSelection(article, selection: selection)
+    }
+
     /// The window narrowed to what the list should display.
     static func applyInMemoryFilters(
         _ articles: [Article],
@@ -220,8 +491,7 @@ enum ArticleQuery {
         searchText: String
     ) -> [Article] {
         let scoped = articles.filter {
-            matchesAltVisibility($0, altVisible: altVisible)
-                && matchesSelection($0, selection: selection)
+            isVisible($0, selection: selection, altVisible: altVisible)
         }
         return applyDisplayFilters(
             scoped,
@@ -259,6 +529,9 @@ enum ArticleQuery {
     struct Derived {
         /// What the list renders.
         var visible: [Article] = []
+        /// Whether the window holds an article visible for the selection and the alt
+        /// setting, judged before hide-read, favourites-only and search.
+        var hasVisibleArticle = false
         /// Counted over the window scoped by selection only — **not** by alt visibility,
         /// and before hideRead/favoritesOnly/search.
         ///
@@ -313,6 +586,7 @@ enum ArticleQuery {
             if matchesSelection { scoped.append(article) }
         }
 
+        derived.hasVisibleArticle = !scoped.isEmpty
         derived.visible = applyDisplayFilters(
             scoped,
             hideRead: hideRead,

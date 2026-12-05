@@ -12,6 +12,13 @@ import XCTest
 class MockURLProtocol: URLProtocol {
     static var mockResponses: [URL: MockResponse] = [:]
 
+    /// The User-Agent each URL was last requested with, so tests can check the headers a
+    /// fetch sends.
+    nonisolated(unsafe) static var userAgents: [URL: String] = [:]
+
+    /// Every URL requested since the last `resetCounters()`.
+    nonisolated(unsafe) static var requestedURLs: Set<URL> = []
+
     struct MockResponse {
         let statusCode: Int
         let headers: [String: String]
@@ -41,6 +48,7 @@ class MockURLProtocol: URLProtocol {
         counterLock.lock()
         inFlight = 0
         maxInFlight = 0
+        requestedURLs.removeAll()
         counterLock.unlock()
     }
 
@@ -67,6 +75,12 @@ class MockURLProtocol: URLProtocol {
 
     override func startLoading() {
         MockURLProtocol.enter()
+        if let url = request.url {
+            MockURLProtocol.counterLock.lock()
+            MockURLProtocol.userAgents[url] = request.value(forHTTPHeaderField: "User-Agent")
+            MockURLProtocol.requestedURLs.insert(url)
+            MockURLProtocol.counterLock.unlock()
+        }
 
         // Deliver asynchronously rather than sleeping inline. `startLoading` is serviced on a
         // shared queue, so blocking it serialises every mock request — which silently turned

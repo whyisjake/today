@@ -9,9 +9,13 @@ import Foundation
 import SwiftData
 
 class DatabaseMigration {
-    static let shared = DatabaseMigration()
+    /// `nonisolated` so the detached backfill task reads it without a hop to the main actor.
+    nonisolated static let shared = DatabaseMigration()
 
-    private let userDefaults = UserDefaults.standard
+    /// `nonisolated(unsafe)` because `backfillDerivedArticleFields` reads and writes it off
+    /// the main actor. `UserDefaults` is documented as thread-safe but is not `Sendable`,
+    /// so plain `nonisolated` is not accepted.
+    nonisolated(unsafe) private let userDefaults = UserDefaults.standard
     private let texturizerMigrationKey = "hasRunTexturizerMigration_v1"
     private let categoryMigrationKey = "hasRunCategoryMigration_v1"
     private let deduplicateFeedsMigrationKey = "hasRunDeduplicateFeedsMigration_v2"
