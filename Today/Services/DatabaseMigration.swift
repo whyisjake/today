@@ -16,7 +16,6 @@ class DatabaseMigration {
     private let categoryMigrationKey = "hasRunCategoryMigration_v1"
     private let deduplicateFeedsMigrationKey = "hasRunDeduplicateFeedsMigration_v2"
     private let derivedFieldsBackfillKey = "hasCompletedDerivedArticleFieldsBackfill_v1"
-    private let redditRSSMigrationKey = "hasRunRedditJSONToRSSMigration_v1"
 
     /// Rows per batch. Bounded so a large store is worked through incrementally rather than
     /// in one long transaction, and large enough that a big store does not produce hundreds
@@ -135,53 +134,86 @@ class DatabaseMigration {
     /// changing `FeedURLNormalizer` alone would leave every existing subscriber broken —
     /// silently, since the failure looks like an empty feed.
     ///
-    /// Only rewrites when the `.rss` form is not already subscribed, so a user who has both
-    /// does not end up with a duplicate pair. Unlike the other migrations here, the completion
-    /// flag is set only after a successful save, so a failed run retries next launch rather
-    /// than marking itself done.
+    /// Kept here for completeness, but the sync normally gets there first: `syncAllFeeds`
+    /// runs `migrateRedditFeedsToRSSIfNeeded` before planning, because this batch runs three
+    /// seconds after launch and the launch sync no longer waits. Without that, the first
+    /// launch after updating fetched every `.json` URL, recorded a 403 per feed, and left
+    /// the repointed feeds looking freshly attempted — empty for up to 30 minutes.
     private func migrateRedditFeedsToRSS(modelContext: ModelContext) async {
-        guard !userDefaults.bool(forKey: redditRSSMigrationKey) else { return }
-
         await MainActor.run {
-            let descriptor = FetchDescriptor<Feed>()
-            guard let feeds = try? modelContext.fetch(descriptor) else {
-                print("Reddit RSS migration: could not fetch feeds; will retry next launch")
-                return
+            Self.migrateRedditFeedsToRSSIfNeeded(in: modelContext)
+        }
+    }
+
+    nonisolated static let redditRSSMigrationKey = "hasRunRedditJSONToRSSMigration_v1"
+
+    /// Repoint `.json` Reddit feeds in `feeds` to `.rss`, without saving.
+    ///
+    /// Flag-free and cheap (string checks only), so `syncAllFeeds` runs it over the feeds it
+    /// has already loaded on every pass. That is deliberately not gated on the UserDefaults
+    /// flag: the test suites run `syncAllFeeds` inside the app host and share its defaults,
+    /// so a flag set there would mark the real store migrated without touching it.
+    ///
+    /// - Parameter existingURLs: URLs already subscribed; a feed whose `.rss` form is among
+    ///   them is left alone rather than duplicated.
+    /// - Returns: how many feeds were repointed.
+    @discardableResult
+    nonisolated static func repointRedditJSONFeeds(_ feeds: [Feed], existingURLs: Set<String>) -> Int {
+        var rewritten = 0
+
+        for feed in feeds where feed.url.contains("reddit.com/r/") && feed.url.hasSuffix(".json") {
+            let rssURL = FeedURLNormalizer.convertRedditURLToRSS(feed.url)
+            guard rssURL != feed.url else { continue }
+            guard !existingURLs.contains(rssURL) else {
+                print("Reddit RSS migration: \(rssURL) already subscribed; leaving \(feed.url) alone")
+                continue
             }
 
-            let existingURLs = Set(feeds.map(\.url))
-            var rewritten = 0
+            feed.url = rssURL
+            // The cached validators describe the old endpoint's 403; keep them and the next
+            // sync sends a conditional request the new endpoint never issued an ETag for.
+            feed.httpEtag = nil
+            feed.httpLastModified = nil
+            feed.lastSyncError = nil
+            feed.consecutiveSyncFailureCount = 0
+            // Due immediately: the backoff and 30-minute freshness clock belonged to the dead
+            // endpoint. Also takes the feed out of the Not Responding group.
+            feed.lastSyncAttempt = nil
+            rewritten += 1
+        }
 
-            for feed in feeds where feed.url.contains("reddit.com/r/") && feed.url.hasSuffix(".json") {
-                let rssURL = FeedURLNormalizer.convertRedditURLToRSS(feed.url)
-                guard rssURL != feed.url else { continue }
-                guard !existingURLs.contains(rssURL) else {
-                    print("Reddit RSS migration: \(rssURL) already subscribed; leaving \(feed.url) alone")
-                    continue
-                }
+        return rewritten
+    }
 
-                feed.url = rssURL
-                // The cached validators describe the old endpoint's 403; keep them and the next
-                // sync sends a conditional request the new endpoint never issued an ETag for.
-                feed.httpEtag = nil
-                feed.httpLastModified = nil
-                feed.lastSyncError = nil
-                feed.consecutiveSyncFailureCount = 0
-                rewritten += 1
-            }
+    /// Run the Reddit `.json` → `.rss` repoint once, on whatever context the caller owns.
+    ///
+    /// Only rewrites when the `.rss` form is not already subscribed, so a user who has both
+    /// does not end up with a duplicate pair. The completion flag is set only after a
+    /// successful save, so a failed run retries rather than marking itself done.
+    ///
+    /// `nonisolated` so the background sync can call it on its own context.
+    nonisolated static func migrateRedditFeedsToRSSIfNeeded(in context: ModelContext) {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: redditRSSMigrationKey) else { return }
 
-            guard rewritten > 0 else {
-                userDefaults.set(true, forKey: redditRSSMigrationKey)
-                return
-            }
+        guard let feeds = try? context.fetch(FetchDescriptor<Feed>()) else {
+            print("Reddit RSS migration: could not fetch feeds; will retry")
+            return
+        }
 
-            do {
-                try modelContext.save()
-                userDefaults.set(true, forKey: redditRSSMigrationKey)
-                print("Reddit RSS migration: repointed \(rewritten) feed(s) from .json to .rss")
-            } catch {
-                print("Reddit RSS migration failed, will retry next launch: \(error.localizedDescription)")
-            }
+        let rewritten = repointRedditJSONFeeds(feeds, existingURLs: Set(feeds.map(\.url)))
+
+        guard rewritten > 0 else {
+            defaults.set(true, forKey: redditRSSMigrationKey)
+            return
+        }
+
+        do {
+            try context.save()
+            defaults.set(true, forKey: redditRSSMigrationKey)
+            print("Reddit RSS migration: repointed \(rewritten) feed(s) from .json to .rss")
+        } catch {
+            print("Reddit RSS migration failed, will retry: \(error.localizedDescription)")
         }
     }
 

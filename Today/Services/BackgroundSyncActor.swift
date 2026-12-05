@@ -114,6 +114,15 @@ enum BackgroundFeedSync {
                 predicate: #Predicate<Feed> { $0.isActive }
             )
             var feeds = try context.fetch(descriptor)
+
+            // Repoint Reddit feeds from the blocked .json endpoint before planning, so the
+            // first pass after updating fetches .rss instead of recording a 403 per feed.
+            // DatabaseMigration does the same three seconds after launch, too late for a
+            // launch pass that no longer waits.
+            if DatabaseMigration.repointRedditJSONFeeds(feeds, existingURLs: Set(feeds.map(\.url))) > 0 {
+                try? context.save()
+            }
+
             if let onlyFeedIDs {
                 feeds = feeds.filter { onlyFeedIDs.contains($0.persistentModelID) }
             }
@@ -290,18 +299,43 @@ enum BackgroundFeedSync {
         #endif
         guard !requests.isEmpty else { return }
 
-        await withTaskGroup(of: Result<ParsedFeedData, FeedFailure>?.self) { group in
-            var next = 0
+        // Throttled hosts (HostThrottle — Reddit) get one request in flight at a time. The
+        // throttle spaces their requests seconds apart, and it waits *inside* the fetch, so a
+        // second Reddit request in flight would only sit in a slot doing nothing. Enough Reddit
+        // feeds at the head of the queue used to occupy all five slots, stalling every other
+        // host behind them. Unthrottled hosts are unaffected.
+        let throttleKeys: [String?] = requests.map { request in
+            URL(string: request.url).flatMap(HostThrottle.key(for:))
+        }
 
-            // Prime the group.
-            while next < min(Self.maxConcurrentRequests, requests.count) {
-                let request = requests[next]
-                group.addTask { await fetchOne(request, session: session) }
-                next += 1
+        await withTaskGroup(of: (key: String?, result: Result<ParsedFeedData, FeedFailure>?).self) { group in
+            var pending = Array(requests.indices)   // planned order: oldest first
+            var busyKeys = Set<String>()
+            var inFlight = 0
+
+            /// Start eligible requests, in planned order, until the slots are full.
+            func fill() {
+                var index = 0
+                while inFlight < Self.maxConcurrentRequests && index < pending.count {
+                    let candidate = pending[index]
+                    let key = throttleKeys[candidate]
+                    if let key, busyKeys.contains(key) {
+                        index += 1 // this host already has a request out; look further down
+                        continue
+                    }
+                    pending.remove(at: index)
+                    if let key { busyKeys.insert(key) }
+                    inFlight += 1
+                    let request = requests[candidate]
+                    group.addTask { (key, await fetchOne(request, session: session)) }
+                }
             }
 
-            // Refill as each completes, so the slot count stays constant.
-            while let result = await group.next() {
+            fill()
+
+            while let (key, result) = await group.next() {
+                inFlight -= 1
+                if let key { busyKeys.remove(key) }
                 if let result { handle(result) } // nil: cancelled before or during the request
 
                 // On cancellation stop scheduling new work, but keep draining what is already
@@ -309,12 +343,9 @@ enum BackgroundFeedSync {
                 //
                 // Past the deadline, likewise: let in-flight requests land and be saved, start
                 // nothing new. The planner hands the rest to the next pass, oldest first.
-                guard !Task.isCancelled, next < requests.count else { continue }
+                guard !Task.isCancelled else { continue }
                 if let deadline, Date() >= deadline { continue }
-
-                let request = requests[next]
-                group.addTask { await fetchOne(request, session: session) }
-                next += 1
+                fill()
             }
         }
     }
