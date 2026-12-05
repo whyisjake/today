@@ -199,6 +199,10 @@ class BackgroundSyncManager: ObservableObject {
             return .skippedAlreadyRunning
         }
         isSyncInProgress = true
+        // A queued request belongs to the pass it arrived during. One left over from a
+        // caller turned away when no pass was really running (a flag set from outside, as
+        // tests do) must not turn this pass into two.
+        queuedFullSync = false
 
         // Released on *every* exit path, and only by the caller that claimed it — the defer
         // sits after the guard above so a caller turned away cannot clear the running sync's
