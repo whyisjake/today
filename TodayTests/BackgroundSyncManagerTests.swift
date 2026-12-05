@@ -195,7 +195,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
         manager.modelContainer = container
 
         let task = Task { @MainActor in
-            await self.manager.performBackgroundSync()
+            _ = await self.manager.performBackgroundSync()
         }
         task.cancel()
         await task.value
@@ -211,7 +211,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
         manager.modelContainer = container
 
         let cancelled = Task { @MainActor in
-            await self.manager.performBackgroundSync()
+            _ = await self.manager.performBackgroundSync()
         }
         cancelled.cancel()
         await cancelled.value
@@ -420,7 +420,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
         let gate = SyncGate()
         holdSyncOpen(with: gate)
 
-        let background = Task { @MainActor in await self.manager.performBackgroundSync() }
+        let background = Task { @MainActor in _ = await self.manager.performBackgroundSync() }
         await waitUntil("the background sync reaches its feed stage") { gate.entries == 1 }
 
         var returned = false
@@ -460,7 +460,7 @@ final class BackgroundSyncManagerTests: XCTestCase {
         let gate = SyncGate()
         holdSyncOpen(with: gate, stopsOnCancel: true)
 
-        let background = Task { @MainActor in await self.manager.performBackgroundSync() }
+        let background = Task { @MainActor in _ = await self.manager.performBackgroundSync() }
         await waitUntil("the sync reaches its feed stage") { gate.entries == 1 }
 
         var released = 0
