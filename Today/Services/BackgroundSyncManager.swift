@@ -30,6 +30,17 @@ class BackgroundSyncManager: ObservableObject {
     /// Always read and written on the main actor to avoid data races.
     @MainActor @Published var isSyncInProgress = false
 
+    /// A full user-initiated sync asked for while another pass was running. Run once the
+    /// current pass ends instead of being dropped — pull to refresh during a launch pass used
+    /// to do nothing, because the launch pass only fetches due feeds.
+    @MainActor private var queuedFullSync = false
+
+    /// The policy of the pass in progress, so a request it already covers is not queued.
+    @MainActor private var runningPolicy: SyncPolicy?
+
+    /// Test seam: when set, passes fetch through this session instead of the policy's.
+    @MainActor var sessionOverride: URLSession?
+
     /// What a call to `performBackgroundSync` did. Lets the BGTask handler report its result
     /// honestly, and lets tests assert the guard paths without a real `BGTask`.
     enum SyncPassResult: Equatable {
@@ -155,13 +166,42 @@ class BackgroundSyncManager: ObservableObject {
             print("⚠️ Sync skipped: no model container yet")
             return .skippedNoContainer
         }
-        guard !isSyncInProgress else { return .skippedAlreadyRunning }
+        guard !isSyncInProgress else {
+            // Queue a full sync only if the running pass will not already do one.
+            if policy == .userInitiated && onlyFeedIDs == nil && runningPolicy != .userInitiated {
+                queuedFullSync = true
+            }
+            return .skippedAlreadyRunning
+        }
         isSyncInProgress = true
-        defer { isSyncInProgress = false }
+        defer {
+            isSyncInProgress = false
+            runningPolicy = nil
+        }
+
+        // isSyncInProgress stays true across a queued pass, so a pull-to-refresh spinner
+        // waiting on it ends when the work it asked for has actually happened.
+        var outcome = await runPass(container: container, policy: policy, onlyFeedIDs: onlyFeedIDs)
+        while queuedFullSync && !Task.isCancelled {
+            queuedFullSync = false
+            outcome = await runPass(container: container, policy: .userInitiated, onlyFeedIDs: nil)
+        }
+        queuedFullSync = false
+        return .ran(outcome)
+    }
+
+    /// One sync pass followed, where appropriate, by OPML subscriptions.
+    @MainActor
+    private func runPass(
+        container: ModelContainer,
+        policy: SyncPolicy,
+        onlyFeedIDs: Set<PersistentIdentifier>?
+    ) async -> SyncOutcome {
+        runningPolicy = onlyFeedIDs == nil ? policy : nil
 
         // BackgroundFeedSync runs parsing and insertion entirely off the main thread
         let outcome = await BackgroundFeedSync.syncAllFeeds(
-            container: container, policy: policy, onlyFeedIDs: onlyFeedIDs
+            container: container, policy: policy, session: sessionOverride, onlyFeedIDs: onlyFeedIDs
         )
 
         // The OPML managers stay main-actor because they own @Published state and
@@ -178,8 +218,7 @@ class BackgroundSyncManager: ObservableObject {
                 await syncOPMLSubscriptions(container: container)
             }
         }
-
-        return .ran(outcome)
+        return outcome
     }
 
     /// Sync OPML subscriptions on the main actor (FeedManager requires mainContext)

@@ -568,20 +568,20 @@ struct TodayView: View {
     }
 
     private func refreshFeeds() async {
-        // Prevent multiple overlapping syncs
-        guard !syncManager.isSyncInProgress else {
-            return
-        }
-
         isRefreshing = true
 
-        // Use BackgroundSyncManager for off-main-thread sync
-        BackgroundSyncManager.shared.triggerManualSync()
-
-        // Wait for sync to complete by observing isSyncInProgress
-        // This provides better UX than hardcoded delays
-        while syncManager.isSyncInProgress {
-            try? await Task.sleep(for: .milliseconds(100))
+        // Pull to refresh fetches every feed. If a pass is already running (say the launch
+        // pass, which only fetches due feeds), the manager queues this one to run straight
+        // after instead of dropping it, and keeps isSyncInProgress set across both.
+        //
+        // An unstructured Task so dismissing the refresh control cannot cancel the sync.
+        let result = await Task {
+            await BackgroundSyncManager.shared.performBackgroundSync(policy: .userInitiated)
+        }.value
+        if result == .skippedAlreadyRunning {
+            while syncManager.isSyncInProgress {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
         }
 
         // Keep refresh indicator visible for a moment so user sees it completed

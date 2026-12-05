@@ -46,6 +46,11 @@ extension FocusedValues {
 @main
 struct TodayApp: App {
     @AppStorage("accentColor") private var accentColor: AccentColorOption = .orange
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// The first activation is the cold launch, which honours the DEBUG sync flags; every
+    /// later return to the foreground runs a plain automatic pass.
+    @State private var hasRunLaunchSync = false
     
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
@@ -137,9 +142,11 @@ struct TodayApp: App {
                         await DatabaseMigration.shared.backfillDerivedArticleFields(container: container)
                     }
 
-                    // Check if we need to sync on launch (content older than 2 hours).
-                    // Delay increased to 1500ms to ensure first frame and @Query fetches complete.
-                    checkAndSyncIfNeeded()
+                    // Launch sync now runs from the scenePhase handler below, on every
+                    // activation rather than once here.
+                }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    handleScenePhase(phase)
                 }
                 #if os(macOS)
                 .frame(minWidth: 900, minHeight: 600)
@@ -275,18 +282,30 @@ struct TodayApp: App {
         #endif
     }
 
-    /// Launch sync. No longer gated on a single global "synced in the last two hours" date:
-    /// an automatic pass asks `SyncPlanner` which feeds are due, so a launch after a recent
-    /// background refresh fetches nothing, and a launch after a long absence fetches only
-    /// the stale feeds, oldest first.
+    /// Sync on activation, schedule background work on backgrounding.
+    ///
+    /// `.active` fires at launch and on every return to the app — including from Control
+    /// Center or a share sheet. That is safe without debouncing: an automatic pass asks
+    /// `SyncPlanner` which feeds are due, so a return within 30 minutes of the last refresh
+    /// issues no requests, and a running pass makes a second request a no-op.
+    ///
+    /// No longer delayed 1.5 s at launch. That delay predates streaming commits, when a sync
+    /// did nothing visible until it finished; now it only postponed fresh content. The network
+    /// round trip already keeps the first save clear of first frame — U1's
+    /// `launch-to-first-list` measurement is what should confirm it.
     @MainActor
-    private func checkAndSyncIfNeeded() {
-        let policy = Self.launchSyncPolicy()
-
-        // Delay sync to let first frame and @Query fetches complete before network work begins
-        Task.detached(priority: .utility) {
-            try? await Task.sleep(for: .milliseconds(1500))
-            await BackgroundSyncManager.shared.triggerManualSync(policy: policy)
+    private func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            let policy = hasRunLaunchSync ? SyncPolicy.automatic : Self.launchSyncPolicy()
+            hasRunLaunchSync = true
+            BackgroundSyncManager.shared.triggerManualSync(policy: policy)
+        case .background:
+            // Leaving the app is the moment to ask iOS for the next background refresh;
+            // scheduling only at launch meant a long session could end with none pending.
+            BackgroundSyncManager.shared.enableBackgroundFetch()
+        default:
+            break
         }
     }
 
@@ -384,9 +403,19 @@ struct TodayApp: App {
             try? context.save()
             print("🧹 [Debug] Deleted \(articles.count) articles for cold-launch test")
         }
-        // Clear the last sync date so checkAndSyncIfNeeded() treats this as a stale launch
+        // Sync is planned per feed now, so clear each feed's clock and validators too. Without
+        // the validators the next fetch is a full 200, not a 304 that would re-add nothing.
+        if let feeds = try? context.fetch(FetchDescriptor<Feed>()) {
+            for feed in feeds {
+                feed.lastSyncAttempt = nil
+                feed.lastFetched = nil
+                feed.httpEtag = nil
+                feed.httpLastModified = nil
+            }
+            try? context.save()
+        }
         UserDefaults.standard.removeObject(forKey: "com.today.lastGlobalSyncDate")
-        print("🧹 [Debug] Reset sync date — app will sync on next launch")
+        print("🧹 [Debug] Reset sync state — every feed is due on this launch")
     }
 
     /// Seed a large store for performance measurement.
@@ -472,22 +501,25 @@ struct TodayApp: App {
 
 // MARK: - Default Feed Setup
 
-/// Insert default feeds on a fresh install, using a background ModelContext to avoid blocking
-/// the main thread. The feed-count check runs on the main actor; inserts run off it.
+/// Insert default feeds on a fresh install. The emptiness check and the inserts both use a
+/// background ModelContext, off the main actor.
 ///
-/// Note: if this completes after the 1500ms launch sync fires, the sync will see zero feeds
-/// and be a no-op. The next background refresh will pick up the defaults. This is acceptable
-/// on first install.
-private func addDefaultFeedsIfNeeded(container: ModelContainer) async {
+/// `@concurrent` because every unannotated function in this module is main-actor isolated —
+/// without it, `Task.detached` would hop straight back to the main thread.
+///
+/// The user-initiated sync at the end no longer races the launch pass: if that pass is still
+/// running (and saw zero feeds), the sync manager queues this full pass to run after it.
+@concurrent nonisolated private func addDefaultFeedsIfNeeded(container: ModelContainer) async {
+    #if DEBUG
+    assert(!Thread.isMainThread, "addDefaultFeedsIfNeeded must not run on the main thread")
+    #endif
     let interval = Perf.begin(.defaultFeedSetup)
     defer { Perf.end(interval) }
 
-    // Check feed count on the main actor (mainContext is @MainActor-bound)
-    let isEmpty = await MainActor.run {
-        let fetchDescriptor = FetchDescriptor<Feed>()
-        let existing = try? container.mainContext.fetch(fetchDescriptor)
-        return existing?.isEmpty ?? true
-    }
+    // Count rather than fetch: this used to materialise every Feed on the main context just
+    // to test for emptiness, which grew with the library on every launch. A background
+    // context keeps it off the main actor entirely.
+    let isEmpty = ((try? ModelContext(container).fetchCount(FetchDescriptor<Feed>())) ?? 0) == 0
 
     guard isEmpty else { return }
 
@@ -517,5 +549,5 @@ private func addDefaultFeedsIfNeeded(container: ModelContainer) async {
     try? context.save()
 
     // Kick off initial sync after default feeds are inserted
-    await BackgroundSyncManager.shared.triggerManualSync()
+    await BackgroundSyncManager.shared.triggerManualSync(policy: .userInitiated)
 }

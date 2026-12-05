@@ -418,6 +418,13 @@ Each unit ships on its own. U2 is pure bug-fixing and can go out immediately; U3
 
 ### U5. Launch and foreground policy
 
+> **Status (2026-12-05): implemented, not yet built or run on device.**
+> - `scenePhase` drives sync: `.active` runs an automatic pass (the first activation honours the DEBUG flags), `.background` submits the next background refresh. `checkAndSyncIfNeeded` is gone, and so is the 1.5 s launch delay — it predates streaming commits; U1 should confirm first frame is unaffected.
+> - `performBackgroundSync` queues a full user-initiated request that arrives mid-pass and runs it straight after, keeping `isSyncInProgress` set across both. Not queued when the running pass is already a full one. Pull to refresh awaits the real pass instead of firing and polling.
+> - `addDefaultFeedsIfNeeded` counts instead of fetching every `Feed`, and is now `@concurrent` with a main-thread assert — it was main-actor isolated by the module default despite running from `Task.detached`.
+> - `-ResetArticlesOnLaunch` also clears each feed's sync clock and validators, so it remains a true cold start under per-feed planning.
+> - Not done: audio-session setup stays in `App.init` (unmeasured; moving it risks the audio-hijack class of bug), and no `beginBackgroundTask` assertion on backgrounding mid-pass.
+
 **Goal:** Opening or returning to the app refreshes only what is due, immediately and without an all-feeds sweep; leaving the app queues background work. Also trims the main-actor launch items that scale with the library.
 
 **Requirements:** R1, R2, R8
