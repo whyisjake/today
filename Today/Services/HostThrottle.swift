@@ -35,6 +35,9 @@ actor HostThrottle {
 
     private var nextAllowed: [String: Date] = [:]
 
+    /// Hosts that answered 429, until when. See `isPenalized`.
+    private var penalizedUntil: [String: Date] = [:]
+
     /// The throttling key for a URL: the registrable domain, so `www.reddit.com`,
     /// `old.reddit.com` and `reddit.com` share one budget — they are one service.
     nonisolated static func key(for url: URL) -> String? {
@@ -68,17 +71,41 @@ actor HostThrottle {
     ///
     /// `Retry-After` is honoured when present (seconds form), since that is the host telling us
     /// exactly how long it wants; otherwise a fixed stand-down applies.
+    ///
+    /// Any host's 429 is recorded in `penalizedUntil`, so the sync can leave that host's other
+    /// feeds for a later pass (`isPenalized`). Paced hosts also push their next slot back.
     func penalize(_ url: URL, retryAfter: String?) {
-        guard let key = Self.key(for: url) else { return }
+        guard let penaltyKey = Self.penaltyKey(for: url) else { return }
 
         let backoff = retryAfter.flatMap(TimeInterval.init) ?? Self.defaultBackoff
         let until = Date().addingTimeInterval(backoff)
-        nextAllowed[key] = max(nextAllowed[key] ?? until, until)
-        Perf.logError("⏳ [Throttle] \(key): 429 — backing off \(String(format: "%.0f", backoff))s")
+        penalizedUntil[penaltyKey] = max(penalizedUntil[penaltyKey] ?? until, until)
+        if let key = Self.key(for: url) {
+            nextAllowed[key] = max(nextAllowed[key] ?? until, until)
+        }
+        Perf.logError("⏳ [Throttle] \(penaltyKey): 429 — backing off \(String(format: "%.0f", backoff))s")
+    }
+
+    /// Whether this host answered 429 recently and its stand-down has not yet passed.
+    ///
+    /// The sync checks this before each request and skips the host's remaining feeds instead
+    /// of queueing them behind the penalty: one 429 used to add a 30-second wait for every
+    /// Reddit feed left in the pass, all while the host was refusing anyway.
+    func isPenalized(_ url: URL, now: Date = Date()) -> Bool {
+        guard let penaltyKey = Self.penaltyKey(for: url), let until = penalizedUntil[penaltyKey] else {
+            return false
+        }
+        return now < until
+    }
+
+    /// Penalties are shared across a paced host's subdomains, and per host otherwise.
+    nonisolated private static func penaltyKey(for url: URL) -> String? {
+        key(for: url) ?? url.host?.lowercased()
     }
 
     /// Testing seam: forget all recorded state.
     func reset() {
         nextAllowed.removeAll()
+        penalizedUntil.removeAll()
     }
 }

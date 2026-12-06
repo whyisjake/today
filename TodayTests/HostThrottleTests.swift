@@ -110,4 +110,29 @@ final class HostThrottleTests: XCTestCase {
         await HostThrottle.shared.waitForTurn(other)
         XCTAssertLessThan(Date().timeIntervalSince(start), 0.5, "other hosts are unaffected")
     }
+
+    // MARK: - Penalties
+
+    /// A 429 marks the host — any host, not only paced ones — until the stand-down passes.
+    func testA429PenalisesTheHostUntilItsStandDownPasses() async throws {
+        let feed = try XCTUnwrap(URL(string: "https://slow.example.com/rss.xml"))
+        let sibling = try XCTUnwrap(URL(string: "https://slow.example.com/other.xml"))
+        let elsewhere = try XCTUnwrap(URL(string: "https://fine.example.com/rss.xml"))
+
+        await HostThrottle.shared.penalize(feed, retryAfter: "60")
+
+        let penalised = await HostThrottle.shared.isPenalized(sibling)
+        let other = await HostThrottle.shared.isPenalized(elsewhere)
+        let later = await HostThrottle.shared.isPenalized(sibling, now: Date().addingTimeInterval(61))
+        XCTAssertTrue(penalised, "the whole host is limiting us, not one URL")
+        XCTAssertFalse(other)
+        XCTAssertFalse(later, "the penalty ends with the stand-down")
+    }
+
+    /// Reddit's subdomains share one penalty, as they share one pacing budget.
+    func testRedditPenaltyCoversEverySubdomain() async throws {
+        await HostThrottle.shared.penalize(try XCTUnwrap(URL(string: "https://www.reddit.com/r/a.rss")), retryAfter: nil)
+        let old = await HostThrottle.shared.isPenalized(try XCTUnwrap(URL(string: "https://old.reddit.com/r/b.rss")))
+        XCTAssertTrue(old)
+    }
 }

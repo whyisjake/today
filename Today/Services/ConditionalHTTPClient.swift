@@ -61,8 +61,14 @@ nonisolated private final class RedirectObserver: NSObject, URLSessionTaskDelega
 }
 
 /// A response that carried a status the caller must not treat as feed content.
-enum HTTPError: LocalizedError {
+nonisolated enum HTTPError: LocalizedError {
     case unexpectedStatus(code: Int, url: URL)
+
+    /// A 429: the host is limiting requests, not reporting a problem with this URL.
+    var isRateLimited: Bool {
+        if case .unexpectedStatus(429, _) = self { return true }
+        return false
+    }
 
     var errorDescription: String? {
         switch self {

@@ -75,10 +75,14 @@ struct TodayApp: App {
 
         #if os(iOS)
         // Configure audio session to mix with other audio (music, podcasts, etc.)
-        // This allows animated GIFs and videos to play without interrupting user's audio
+        // This allows animated GIFs and videos to play without interrupting user's audio.
+        //
+        // Category only — no `setActive(true)`. Nothing plays at launch, and both players set
+        // and activate their own session before they do. Activating here was a synchronous
+        // call on the main thread during launch, which AVFoundation itself flags ("can lead to
+        // UI unresponsiveness if called on the main thread").
         do {
             try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
-            try AVAudioSession.sharedInstance().setActive(true)
         } catch {
             print("Failed to set audio session category: \(error)")
         }

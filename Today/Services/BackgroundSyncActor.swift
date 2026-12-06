@@ -42,6 +42,9 @@ nonisolated struct FeedFailure: Sendable, Error {
     /// The request timed out. Background passes use short timeouts and do not count these
     /// against the feed's health (see `SyncPolicy.timeoutsCountAsFailures`).
     var isTimeout = false
+    /// The host answered 429. That is the host limiting this app, not the feed being broken,
+    /// so it never counts against the feed's health.
+    var isRateLimited = false
 }
 
 /// Everything the fetch phase learned. Failures are carried rather than dropped so the sync
@@ -301,7 +304,8 @@ nonisolated enum BackgroundFeedSync {
                     }
                 case .failure(let failure):
                     outcome.failed += 1
-                    let counts = !failure.isTimeout || policy.timeoutsCountAsFailures
+                    let counts = !failure.isRateLimited
+                        && (!failure.isTimeout || policy.timeoutsCountAsFailures)
                     if applyFeedFailure(failure, in: writer, countsAgainstHealth: counts) { pendingFailures += 1 }
                     if pendingCommitted + pendingFailures >= Self.coalescedSaveBatch { flush() }
                 }
@@ -457,6 +461,13 @@ nonisolated enum BackgroundFeedSync {
         // Cheap early exit so a cancelled sync stops issuing requests promptly.
         if Task.isCancelled { return nil }
 
+        // A host that has just answered 429 is skipped for the rest of the pass: no request,
+        // no recorded attempt, so the feed stays due and the next pass picks it up.
+        if let url = URL(string: request.url), await HostThrottle.shared.isPenalized(url) {
+            Perf.log("⏭️ [Sync] \(request.url): host is rate limiting; left for the next pass")
+            return nil
+        }
+
         let feedInterval = Perf.begin(.syncFeedFetch, request.url)
         defer { Perf.end(feedInterval) }
 
@@ -486,6 +497,9 @@ nonisolated enum BackgroundFeedSync {
         } catch let error as URLError where error.code == .timedOut {
             if Task.isCancelled { return nil }
             return .failure(FeedFailure(id: request.id, message: error.localizedDescription, isTimeout: true))
+        } catch let error as HTTPError where error.isRateLimited {
+            Perf.logError("❌ [Sync] \(request.url): \(error.localizedDescription)")
+            return .failure(FeedFailure(id: request.id, message: error.localizedDescription, isRateLimited: true))
         } catch {
             // Any other error raised after cancellation is a side effect of it, not the feed.
             if Task.isCancelled { return nil }

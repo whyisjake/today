@@ -111,6 +111,44 @@ final class ThrottledHostSchedulingTests: XCTestCase {
         XCTAssertGreaterThan(try ModelContext(container).fetchCount(FetchDescriptor<Article>()), 0)
     }
 
+    /// A 429 is the host limiting the app, not the feed failing: it must not count towards
+    /// Not Responding, and the host's remaining feeds are left for the next pass rather than
+    /// each waiting out the 30-second penalty in turn.
+    func testRateLimitedHostIsNotChargedAndItsOtherFeedsWait() async throws {
+        let limitedURL = "https://www.reddit.com/r/first.rss"
+        let deferredURL = "https://www.reddit.com/r/second.rss"
+        let otherURL = "https://site.example.com/rss.xml"
+        MockURLProtocol.mockResponses[URL(string: limitedURL)!] = MockURLProtocol.MockResponse(
+            statusCode: 429, headers: [:], data: Data("Too Many Requests".utf8), redirectURL: nil
+        )
+        _ = try request(url: deferredURL, delay: 0)
+        _ = try request(url: otherURL, delay: 0)
+        let context = ModelContext(container)
+        let limited = Feed(title: "Limited", url: limitedURL, category: "Reddit")
+        context.insert(limited)
+        // Planned order is oldest attempt first: the limited feed (never attempted) goes
+        // before the deferred one, which was attempted long ago.
+        let deferred = try XCTUnwrap(
+            try context.fetch(FetchDescriptor<Feed>(predicate: #Predicate { $0.url == deferredURL })).first
+        )
+        deferred.lastSyncAttempt = Date().addingTimeInterval(-86_400)
+        try context.save()
+        MockURLProtocol.resetCounters()
+
+        let start = Date()
+        let outcome = await BackgroundFeedSync.syncAllFeeds(container: container, session: mockSession)
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10, "the pass must not wait out the penalty")
+        XCTAssertFalse(MockURLProtocol.requestedURLs.contains(URL(string: deferredURL)!), "left for the next pass")
+        XCTAssertEqual(outcome.remaining, 1)
+
+        let stored = try ModelContext(container).fetch(FetchDescriptor<Feed>())
+        let limitedFeed = try XCTUnwrap(stored.first { $0.url == limitedURL })
+        XCTAssertEqual(limitedFeed.consecutiveSyncFailureCount ?? 0, 0, "a 429 is not the feed's fault")
+        XCTAssertNotNil(limitedFeed.lastSyncAttempt, "but the attempt is recorded, so it is not retried at once")
+        XCTAssertNotNil(try XCTUnwrap(stored.first { $0.url == otherURL }).lastFetched, "other hosts are unaffected")
+    }
+
     // MARK: - Helpers
 
     private func request(url: String, delay: TimeInterval) throws -> FeedFetchRequest {
