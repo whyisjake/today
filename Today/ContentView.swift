@@ -139,6 +139,15 @@ struct SidebarContentView: View {
     /// Changed only through `send(_:)`.
     @State private var windowState = ArticleWindowState(referenceDate: .now)
 
+    /// The Today column's filter, sort and search. Held here, beside the query, so they
+    /// are applied in the fetch rather than over a fetched window in the column's `body`.
+    @State private var controls = ArticleListControls()
+    /// Pages of `ArticleQuery.pageSize` rows asked for. See TodayView.
+    @State private var pageCount = 1
+    @State private var stats = ArticleQuery.ListStats()
+    @State private var hasLoadedStats = false
+    @State private var dataGeneration = 0
+
     enum SidebarItem: Hashable {
         case today
         case feeds
@@ -154,9 +163,32 @@ struct SidebarContentView: View {
         self.modelContext = modelContext
     }
 
+    private var listLimit: Int { ArticleQuery.pageSize * pageCount }
+
+    private var listRange: ArticleQuery.ListRange? {
+        windowState.rollingListRange(daysBack: Self.recentWindowDays)
+    }
+
+    /// Changes when the list becomes a different list; paging restarts.
+    private var pagingIdentity: String {
+        "\(controls)|\(showAltFeeds)|\(windowState.listIdentity)"
+    }
+
+    private var statsKey: String {
+        "\(showAltFeeds)|\(String(describing: listRange))|\(dataGeneration)"
+    }
+
     var body: some View {
         ArticleWindow(
-            list: windowState.rollingListDescriptor(daysBack: Self.recentWindowDays),
+            list: listRange.map {
+                ArticleQuery.listDescriptor(
+                    selection: .all,
+                    filter: controls.listFilter(altVisible: showAltFeeds),
+                    range: $0,
+                    sort: controls.listSort,
+                    limit: listLimit
+                )
+            },
             state: windowState,
             selection: .all,
             altVisible: showAltFeeds,
@@ -166,6 +198,10 @@ struct SidebarContentView: View {
                 modelContext: modelContext,
                 windowArticles: window,
                 windowState: windowState,
+                stats: stats,
+                controls: $controls,
+                hasMoreRows: window.count >= listLimit,
+                loadMoreRows: { pageCount += 1 },
                 send: send,
                 loadPrevious: loadPrevious
             )
@@ -175,6 +211,36 @@ struct SidebarContentView: View {
         .onChange(of: showAltFeeds) { _, _ in
             send(.visibilityChanged)
         }
+        .onChange(of: pagingIdentity) { _, _ in
+            pageCount = 1
+        }
+        .task(id: statsKey) {
+            await refreshStats()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: ModelContext.didSave)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            dataGeneration &+= 1
+        }
+    }
+
+    /// Off-main counts for the column: whether its window holds anything, and the store
+    /// totals behind its empty state. As in TodayView.
+    private func refreshStats() async {
+        if hasLoadedStats {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+        }
+        let fresh = await ArticleQuery.listStats(
+            container: modelContext.container,
+            selection: .all,
+            altVisible: showAltFeeds,
+            range: listRange
+        )
+        guard !Task.isCancelled else { return }
+        hasLoadedStats = true
+        if fresh != stats { stats = fresh }
     }
 
     /// The only way the window state changes. Runs the resolver when the state asks.
@@ -226,36 +292,6 @@ struct SidebarContentView: View {
     }
 }
 
-/// What the launch auto-select should do now.
-///
-/// The sidebar selects the first article once, for the first window it shows. Every later
-/// change of window must leave the selection alone: selecting an article opens it, and
-/// opening it marks it read.
-enum SidebarLaunchAutoSelect: Equatable {
-    /// The first window, or its rows, has not landed yet.
-    case wait
-    case selectFirst
-    /// Launch is over. Nothing is selected automatically from here on.
-    case close
-
-    static func decide(
-        mode: ArticleWindowState.Mode,
-        hasRows: Bool,
-        hasSelection: Bool
-    ) -> SidebarLaunchAutoSelect {
-        if hasSelection { return .close }
-        switch mode {
-        case .resolving:
-            return .wait
-        case .empty:
-            // Articles that arrive later arrive as a change of window.
-            return .close
-        case .today, .latest:
-            return hasRows ? .selectFirst : .wait
-        }
-    }
-}
-
 /// Where previous and next go from the open article.
 ///
 /// The open article can be missing from the list: the launch auto-select picks from
@@ -291,17 +327,19 @@ struct SidebarSplitView: View {
     typealias SidebarItem = SidebarContentView.SidebarItem
 
     let modelContext: ModelContext
-    /// Rows fetched for the current window by `SidebarContentView`.
+    /// Rows fetched for the current window by `SidebarContentView`: one or more pages,
+    /// already filtered, searched and sorted by the Today column's controls.
     let windowArticles: [Article]
     let windowState: ArticleWindowState
+    let stats: ArticleQuery.ListStats
+    @Binding var controls: ArticleListControls
+    let hasMoreRows: Bool
+    let loadMoreRows: () -> Void
     let send: (ArticleWindowState.Event) -> Void
     let loadPrevious: () -> Void
 
     @Query(sort: \Feed.title) private var feeds: [Feed]
     @ObservedObject private var syncManager = BackgroundSyncManager.shared
-
-    /// Open from launch until the first window has been shown. See SidebarLaunchAutoSelect.
-    @State private var launchAutoSelectPending = true
 
     @AppStorage("showAltCategory") private var showAltFeeds = false
     @AppStorage("accentColor") private var accentColor: AccentColorOption = .orange
@@ -316,12 +354,20 @@ struct SidebarSplitView: View {
         modelContext: ModelContext,
         windowArticles: [Article],
         windowState: ArticleWindowState,
+        stats: ArticleQuery.ListStats,
+        controls: Binding<ArticleListControls>,
+        hasMoreRows: Bool,
+        loadMoreRows: @escaping () -> Void,
         send: @escaping (ArticleWindowState.Event) -> Void,
         loadPrevious: @escaping () -> Void
     ) {
         self.modelContext = modelContext
         self.windowArticles = windowArticles
         self.windowState = windowState
+        self.stats = stats
+        self._controls = controls
+        self.hasMoreRows = hasMoreRows
+        self.loadMoreRows = loadMoreRows
         self.send = send
         self.loadPrevious = loadPrevious
     }
@@ -376,45 +422,14 @@ struct SidebarSplitView: View {
         .onAppear {
             logger.info("🚀 SidebarContentView appeared with \(self.feeds.count) feeds, \(self.windowArticles.count) articles in window")
         }
-        // The launch auto-select has three chances to run: now, when the first resolve
-        // lands, and when that window's rows arrive.
-        .task {
-            autoSelectForLaunch()
-        }
-        .onChange(of: windowState.mode) { _, _ in
-            autoSelectForLaunch()
-        }
-        .onChange(of: rows.isEmpty) { _, isEmpty in
-            if isEmpty {
+        // Nothing is selected at launch. Opening the first article automatically started
+        // WebKit's content and GPU processes during launch (about four seconds each in a
+        // device log) and marked an article read that the reader had not chosen.
+        .onChange(of: stats.window.hasVisibleArticle) { _, hasVisibleArticle in
+            if !hasVisibleArticle {
                 // The window emptied underneath the list (a feed was deleted, say, or Alt
                 // was switched), judged before the column's own filter and search.
                 send(.windowEmptied)
-            } else {
-                autoSelectForLaunch()
-            }
-        }
-    }
-
-    /// Selects the first article of the first window shown, once. Keying it on the row
-    /// count going from zero to something would not do: a change of window does that too.
-    ///
-    /// It writes `selectedArticle` directly rather than through `readerSelection`, so it
-    /// does not count as the reader opening an article.
-    private func autoSelectForLaunch() {
-        guard launchAutoSelectPending else { return }
-        let rows = recentArticles
-        switch SidebarLaunchAutoSelect.decide(
-            mode: windowState.mode, hasRows: !rows.isEmpty, hasSelection: selectedArticle != nil
-        ) {
-        case .wait:
-            break
-        case .close:
-            launchAutoSelectPending = false
-        case .selectFirst:
-            launchAutoSelectPending = false
-            if let firstArticle = rows.first {
-                selectedArticle = firstArticle
-                logger.info("📄 Auto-selected first article: \(firstArticle.title)")
             }
         }
     }
@@ -465,17 +480,15 @@ struct SidebarSplitView: View {
     /// Articles for the sidebar's Today list: whatever window `SidebarContentView`
     /// resolved, the rolling 7 days or the days behind "Latest from <date>".
     ///
-    /// Derived rather than cached. The query is bounded to the window, so there is nothing
-    /// expensive to keep, and a cache keyed on the article count would serve stale rows
-    /// after a sync that replaced articles without changing the total. `body` derives it
-    /// once and hands the rows down.
+    /// The fetch applied the window, Alt and the column's controls, and holds at most the
+    /// pages asked for. This pass only catches an Alt category in a casing the predicate
+    /// does not spell out. It used to filter the whole 3,000-row window here, on every
+    /// render of the split view — including each tick of an audio player's progress.
     private var recentArticles: [Article] {
-        Perf.measure(.articleListDerivation, "sidebar: \(windowArticles.count) in window") {
-            windowState.rollingWindowArticles(
-                windowArticles,
-                daysBack: SidebarContentView.recentWindowDays,
-                altVisible: showAltFeeds
-            )
+        Perf.measure(.articleListDerivation, "sidebar: \(windowArticles.count) rows") {
+            windowArticles.filter {
+                ArticleQuery.isVisible($0, selection: .all, altVisible: showAltFeeds)
+            }
         }
     }
 
@@ -500,17 +513,19 @@ struct SidebarSplitView: View {
                 ? .resolve(
                     hasFeeds: !feeds.isEmpty,
                     isSyncing: syncManager.isSyncInProgress,
-                    storeHasArticles: storeHasArticles
+                    storeHasArticles: stats.totals.hasArticles
                 )
                 : .plain,
-            window: ArticleListWindow(state: windowState, send: send, loadPrevious: loadPrevious)
+            window: ArticleListWindow(
+                state: windowState,
+                send: send,
+                loadPrevious: loadPrevious,
+                hasVisibleArticle: stats.window.hasVisibleArticle,
+                hasMoreRows: hasMoreRows,
+                loadMoreRows: loadMoreRows
+            ),
+            controls: $controls
         )
-    }
-
-    /// Whether the store holds any article at all, visible or not. Only read while the
-    /// Today column's empty state is on screen.
-    private var storeHasArticles: Bool {
-        ArticleQuery.storeHasArticles(in: modelContext)
     }
 
     // MARK: - Main Split View
@@ -798,6 +813,39 @@ struct ArticleListWindow {
     let state: ArticleWindowState
     let send: (ArticleWindowState.Event) -> Void
     let loadPrevious: () -> Void
+    /// The window holds a visible article before the column's filter and search. Decides
+    /// between the window's empty state and "nothing matches".
+    var hasVisibleArticle = true
+    /// The last page was full, so reaching the last row asks for another.
+    var hasMoreRows = false
+    var loadMoreRows: () -> Void = {}
+}
+
+/// A list column's filter, sort and search.
+///
+/// The Today column hands these to its owner, which applies them in the fetch. A feed's
+/// list keeps them to itself and applies them to the rows it was handed.
+struct ArticleListControls: Equatable {
+    var filter: ArticleFilter = .all
+    var sort: ArticleSort = .newest
+    var searchText = ""
+
+    func listFilter(altVisible: Bool) -> ArticleQuery.ListFilter {
+        ArticleQuery.ListFilter(
+            altVisible: altVisible,
+            hideRead: filter == .unread,
+            favoritesOnly: filter == .favorites,
+            searchText: searchText
+        )
+    }
+
+    var listSort: ArticleQuery.ListSort {
+        switch sort {
+        case .newest: return .newest
+        case .oldest: return .oldest
+        case .title: return .title
+        }
+    }
 }
 
 struct ArticleListColumn: View {
@@ -806,14 +854,28 @@ struct ArticleListColumn: View {
     @Binding var selectedArticle: Article?
     var emptyCase: ArticleListEmptyCase = .plain
     var window: ArticleListWindow?
-    @State private var searchText = ""
+    /// Set by an owner that applies filter, sort and search in its fetch (the Today
+    /// column). Without it the column applies them itself to the rows it was handed.
+    var controls: Binding<ArticleListControls>?
+    @State private var localControls = ArticleListControls()
     /// The row that last reported itself as the top of the list. See TodayView.
     @State private var firstRowID: PersistentIdentifier?
-    @State private var filter: ArticleFilter = .all
-    @State private var sort: ArticleSort = .newest
+
+    private var activeControls: Binding<ArticleListControls> {
+        controls ?? $localControls
+    }
+
+    private var filter: ArticleFilter { activeControls.wrappedValue.filter }
+    private var sort: ArticleSort { activeControls.wrappedValue.sort }
+    private var searchText: String { activeControls.wrappedValue.searchText }
+
+    /// Whether the reader has narrowed the list with the filter or search.
+    private var isNarrowed: Bool { filter != .all || !searchText.isEmpty }
 
     private var processedArticles: [Article] {
-        Perf.measure(.articleListDerivation, "list column: \(articles.count) articles") {
+        // The owner already filtered, searched and sorted in the fetch.
+        if controls != nil { return articles }
+        return Perf.measure(.articleListDerivation, "list column: \(articles.count) articles") {
             var result = articles
             result = applyFilter(to: result)
             result = applySearch(to: result)
@@ -858,7 +920,7 @@ struct ArticleListColumn: View {
     var body: some View {
         articleList
             .navigationTitle(title)
-            .searchable(text: $searchText, prompt: "Search articles")
+            .searchable(text: activeControls.searchText, prompt: "Search articles")
             .onAppear {
                 logger.info("📋 ArticleListColumn appeared: \(title) with \(articles.count) articles")
             }
@@ -869,7 +931,7 @@ struct ArticleListColumn: View {
                 ToolbarItemGroup(placement: .primaryAction) {
                     // Filter menu
                     Menu {
-                        Picker("Filter", selection: $filter) {
+                        Picker("Filter", selection: activeControls.filter) {
                             ForEach(ArticleFilter.allCases, id: \.self) { filterOption in
                                 Label(filterOption.rawValue, systemImage: filterOption.systemImage)
                                     .tag(filterOption)
@@ -881,7 +943,7 @@ struct ArticleListColumn: View {
 
                     // Sort menu
                     Menu {
-                        Picker("Sort", selection: $sort) {
+                        Picker("Sort", selection: activeControls.sort) {
                             ForEach(ArticleSort.allCases, id: \.self) { sortOption in
                                 Label(sortOption.rawValue, systemImage: sortOption.systemImage)
                                     .tag(sortOption)
@@ -901,9 +963,15 @@ struct ArticleListColumn: View {
             // cannot flash over a store that has articles.
             Color.clear
         } else if articles.isEmpty {
-            // Judged on the articles handed in, before this column's filter and search:
-            // those narrow a list that exists and are not a reason to explain an empty one.
-            emptyState
+            if controls != nil, isNarrowed, window?.hasVisibleArticle == true {
+                // The owner's fetch applied the filter and search, so an empty list here
+                // can mean "nothing matches" over a window that has articles.
+                noMatchesState
+            } else {
+                // Judged before this column's filter and search: those narrow a list that
+                // exists and are not a reason to explain an empty one.
+                emptyState
+            }
         } else {
             populatedList(processedArticles)
                 // A different window is a different list: start it at the top. Load
@@ -931,9 +999,11 @@ struct ArticleListColumn: View {
                         }
                         .id(article.id)
                         .modifier(firstRowTracking(article, first: rows.first))
+                        .onAppear { loadMoreIfLast(article, in: rows) }
                 }
                 loadPreviousRow
             }
+            .onAppear { markFirstListShown() }
             .onChange(of: selectedArticle) { _, newValue in
                 if let article = newValue {
                     withAnimation {
@@ -948,9 +1018,11 @@ struct ArticleListColumn: View {
                 SidebarArticleRow(article: article, isSelected: selectedArticle?.id == article.id)
                     .tag(article)
                     .modifier(firstRowTracking(article, first: rows.first))
+                    .onAppear { loadMoreIfLast(article, in: rows) }
             }
             loadPreviousRow
         }
+        .onAppear { markFirstListShown() }
         .refreshable {
             await BackgroundSyncManager.shared.syncAndWait()
         }
@@ -966,11 +1038,23 @@ struct ArticleListColumn: View {
         )
     }
 
+    /// The last row asks the owner for the next page.
+    private func loadMoreIfLast(_ article: Article, in rows: [Article]) {
+        guard let window, window.hasMoreRows,
+              article.persistentModelID == rows.last?.persistentModelID else { return }
+        window.loadMoreRows()
+    }
+
+    private func markFirstListShown() {
+        if window != nil { Perf.markFirstListShown("sidebar") }
+    }
+
     /// In "Latest from <date>", steps to the previous day that has visible articles.
-    /// Hidden once there is none. The rolling Today window has no such step.
+    /// Hidden once there is none, and until every row of the current range is loaded.
+    /// The rolling Today window has no such step.
     @ViewBuilder
     private var loadPreviousRow: some View {
-        if let window, window.state.fallbackBounds != nil, window.state.canLoadPrevious {
+        if let window, !window.hasMoreRows, window.state.fallbackBounds != nil, window.state.canLoadPrevious {
             Button {
                 window.loadPrevious()
             } label: {
@@ -1001,6 +1085,19 @@ struct ArticleListColumn: View {
             await BackgroundSyncManager.shared.syncAndWait()
         }
         #endif
+    }
+
+    /// The window has articles; the filter or search hid them all.
+    @ViewBuilder
+    private var noMatchesState: some View {
+        if !searchText.isEmpty {
+            ContentUnavailableView.search(text: searchText)
+        } else {
+            ContentUnavailableView(
+                filter == .favorites ? "No Favorites" : "No Unread Articles",
+                systemImage: filter.systemImage
+            )
+        }
     }
 
     private var emptyStateContent: some View {

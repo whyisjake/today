@@ -21,6 +21,9 @@ import os
 nonisolated enum PerfPhase: CaseIterable {
     // Launch
     case appInit
+    /// `TodayApp.init` to the first article list on screen with rows in it: the number
+    /// the reader feels as "launch". Ended by `Perf.markFirstListShown`.
+    case launchToFirstList
     case defaultFeedSetup
     case databaseMigration
     case plainTextBackfill
@@ -43,6 +46,7 @@ nonisolated enum PerfPhase: CaseIterable {
     var name: StaticString {
         switch self {
         case .appInit: return "app-init"
+        case .launchToFirstList: return "launch-to-first-list"
         case .defaultFeedSetup: return "default-feed-setup"
         case .databaseMigration: return "database-migration"
         case .plainTextBackfill: return "plain-text-backfill"
@@ -65,6 +69,10 @@ nonisolated enum PerfPhase: CaseIterable {
         switch self {
         case .articleListDerivation, .articleCountAggregate:
             return .milliseconds(10)
+        case .launchToFirstList:
+            // Effectively always logged: it happens once per launch and is the headline
+            // number. Positive, as PerformanceSignpostsTests requires of every phase.
+            return .nanoseconds(1)
         case .appInit, .defaultFeedSetup:
             return .milliseconds(50)
         case .syncFeedParse:
@@ -113,6 +121,10 @@ nonisolated enum Perf {
         fileprivate let id: OSSignpostID
         fileprivate let state: OSSignpostIntervalState
         fileprivate let started: ContinuousClock.Instant
+        /// The message `begin` was given, repeated in the Console line when `end` has none.
+        /// Before this, "article-list-derivation took 2317.9ms" did not say over how many
+        /// rows.
+        fileprivate let beginMessage: String?
     }
 
     // MARK: - Interval API
@@ -125,7 +137,7 @@ nonisolated enum Perf {
         } else {
             state = signposter.beginInterval(phase.name, id: id)
         }
-        return Interval(phase: phase, id: id, state: state, started: .now)
+        return Interval(phase: phase, id: id, state: state, started: .now, beginMessage: message)
     }
 
     static func end(_ interval: Interval, _ message: String? = nil) {
@@ -141,7 +153,7 @@ nonisolated enum Perf {
         let name = String(describing: interval.phase.name)
         let ms = Double(elapsed.components.attoseconds) / 1e15
             + Double(elapsed.components.seconds) * 1000
-        if let message {
+        if let message = message ?? interval.beginMessage {
             logger.info("⏱️ \(name, privacy: .public) took \(ms, format: .fixed(precision: 1))ms — \(message, privacy: .public)")
         } else {
             logger.info("⏱️ \(name, privacy: .public) took \(ms, format: .fixed(precision: 1))ms")
@@ -217,6 +229,34 @@ nonisolated enum Perf {
         let thread = ranOnMain.map { $0 ? "true" : "false" } ?? "unknown"
         end(parse.interval, "main=\(thread) \(parse.label)")
         return ranOnMain
+    }
+
+    // MARK: - Launch
+
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchInterval: Interval?
+    nonisolated(unsafe) private static var hasShownFirstList = false
+
+    /// Start of `launch-to-first-list`. Called first thing in `TodayApp.init`.
+    static func markLaunchStarted() {
+        launchLock.withLock {
+            guard launchInterval == nil, !hasShownFirstList else { return }
+            launchInterval = begin(.launchToFirstList)
+        }
+    }
+
+    /// End of `launch-to-first-list`, from whichever list first appears with rows. Only
+    /// the first call in a process counts.
+    static func markFirstListShown(_ surface: String) {
+        let interval: Interval? = launchLock.withLock {
+            guard !hasShownFirstList else { return nil }
+            hasShownFirstList = true
+            defer { launchInterval = nil }
+            return launchInterval
+        }
+        if let interval {
+            end(interval, surface)
+        }
     }
 
     // MARK: - Point events

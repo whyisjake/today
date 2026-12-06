@@ -152,6 +152,16 @@ with `ArticleQuery` rather than by hand, so filter semantics stay identical acro
 list, the sidebar and the feed views. Add `relationshipKeyPathsForPrefetching: [\.feed]`
 whenever the results touch `article.feed`.
 
+**Lists fetch a page, not a window.** `TodayView` and the sidebar's Today column use
+`ArticleQuery.listDescriptor`: selection, Alt, hide-read, favourites, search and sort are
+all in the predicate, and `fetchLimit` is `ArticleQuery.pageSize` × pages, growing when the
+last row appears. Counts, category chips and "does the window hold anything" come from
+`ArticleQuery.listStats`, which runs count queries on a background context from a `.task`
+keyed on `ModelContext.didSave`. Do not reintroduce work over the whole window in `body`:
+each save during a sync refreshes the query and re-runs `body`, and that pattern was a 2.3 s
+main-thread stall at launch. `derive` / `applyInMemoryFilters` remain as the reference
+semantics; `TodayTests/ArticleQueryPagingTests.swift` holds the paged fetch to them.
+
 Two known exceptions remain: `TodayView.markAllAsRead()` and
 `TodayApp.markAllArticlesAsRead()` fetch every unread article with no limit, on the main
 context (about 700 ms for 7,291 unread on a simulator; see `docs/performance-baseline.md`).

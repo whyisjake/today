@@ -4,6 +4,11 @@
 //
 //  Builds bounded article fetches, replacing "fetch every Article and filter it in Swift".
 //
+//  The list surfaces (TodayView, the sidebar's Today column) now use the paged fetch at the
+//  bottom of this file, `listDescriptor`, which puts every filter in the predicate and asks
+//  for a page at a time; see "Paged lists" there. What follows describes the original
+//  window fetch, which the AI features and the reference tests still use.
+//
 //  Split of responsibility, and why it is where it is:
 //
 //  - Database predicate: the date window, the category selection, and the podcast flag.
@@ -37,7 +42,7 @@ import SwiftData
 ///
 /// Modelled as a value rather than a raw string so the query layer does not have to know
 /// that "Podcasts" is a localised, virtual category.
-enum ArticleSelection: Equatable {
+nonisolated enum ArticleSelection: Equatable, Sendable {
     case all
     case podcasts
     case category(String)
@@ -156,7 +161,7 @@ enum ArticleQuery {
     /// what the predicate returned. That only happens for an Alt category stored in a
     /// casing other than "Alt" or "alt", so a small number is enough to get past a stray
     /// row without turning one fetch into an unbounded walk.
-    static let resolverRetryLimit = 8
+    nonisolated static let resolverRetryLimit = 8
 
     /// Decides which window a surface should show.
     ///
@@ -324,7 +329,7 @@ enum ArticleQuery {
     /// so the plain inequality would drop feed-less articles that the Swift filter shows.
     /// Alt shown is a disjunction over the stored spellings and excludes a nil feed, as
     /// the Swift filter does.
-    private static func visiblePredicate(
+    nonisolated private static func visiblePredicate(
         selection: ArticleSelection,
         altVisible: Bool,
         after: Date,
@@ -369,13 +374,13 @@ enum ArticleQuery {
     }
 
     /// Whether a feed category is the Alt one, in any casing.
-    static func isAltCategory(_ category: String) -> Bool {
+    nonisolated static func isAltCategory(_ category: String) -> Bool {
         category.lowercased() == "alt"
     }
 
     /// The largest date strictly earlier than `date`, turning an exclusive upper bound
     /// into the inclusive one the predicates use.
-    private static func justBefore(_ date: Date) -> Date {
+    nonisolated private static func justBefore(_ date: Date) -> Date {
         Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.nextDown)
     }
 
@@ -607,5 +612,326 @@ enum ArticleQuery {
         case .podcasts: return .podcasts
         case .all, .category: return .all
         }
+    }
+
+    // MARK: - Paged lists
+    //
+    // The list surfaces used to fetch their whole window (up to `defaultFetchLimit`, 3,000
+    // rows) on the main thread and then filter, count and sort it in Swift inside `body`,
+    // again on every render. On a 54-feed library that was a 2.3 s main-thread stall at
+    // launch, repeated after every save during a sync, since each save refreshes the query.
+    //
+    // A paged list instead asks the store for exactly the rows it shows: every filter is in
+    // the predicate, so a small `fetchLimit` cannot hide a row the reader should see, and the
+    // page grows as the reader scrolls. What the old pass also produced — counts, category
+    // chips, whether the window holds anything — comes from `listStats`, on a background
+    // context. `derive` and `applyInMemoryFilters` above stay as the reference semantics:
+    // ArticleQueryPagingTests checks the paged fetch returns what they return.
+
+    /// Rows a paged list asks for at a time. Two to three screens on an iPad.
+    nonisolated static let pageSize = 150
+
+    /// Everything that narrows a list beyond its window and selection.
+    nonisolated struct ListFilter: Equatable, Sendable {
+        var altVisible: Bool
+        var hideRead = false
+        var favoritesOnly = false
+        /// Matched against title and description. Empty means no search.
+        var searchText = ""
+    }
+
+    /// The orders a list can be shown in. The sidebar's list column offers all three.
+    nonisolated enum ListSort: Equatable, Sendable {
+        case newest
+        case oldest
+        case title
+    }
+
+    /// A list's date range, both ends inclusive.
+    nonisolated struct ListRange: Equatable, Sendable {
+        var from: Date
+        var through: Date
+
+        /// No date bounds at all: what podcasts use, since episodes are infrequent and the
+        /// whole back catalogue is expected (see `windowDescriptor`).
+        static let unbounded = ListRange(from: .distantPast, through: .distantFuture)
+    }
+
+    /// The range a selection actually fetches over: podcasts ignore dates.
+    nonisolated static func effectiveRange(_ range: ListRange, selection: ArticleSelection) -> ListRange {
+        selection == .podcasts ? .unbounded : range
+    }
+
+    nonisolated static func sortDescriptors(_ sort: ListSort) -> [SortDescriptor<Article>] {
+        switch sort {
+        case .newest:
+            return [SortDescriptor(\Article.publishedDate, order: .reverse)]
+        case .oldest:
+            return [SortDescriptor(\Article.publishedDate, order: .forward)]
+        case .title:
+            return [
+                SortDescriptor(\Article.title, order: .forward),
+                SortDescriptor(\Article.publishedDate, order: .reverse)
+            ]
+        }
+    }
+
+    /// One page — or several, as `limit` grows — of a list, with every filter in the
+    /// predicate.
+    ///
+    /// Alt visibility uses the predicate forms PredicateCapabilityProbeTests proves equal to
+    /// the Swift filter for the stored spellings "Alt" and "alt". A category spelled any
+    /// other way would slip through, so callers keep a Swift `isVisible` pass over the page,
+    /// which costs at most `limit` checks.
+    nonisolated static func listDescriptor(
+        selection: ArticleSelection,
+        filter: ListFilter,
+        range: ListRange,
+        sort: ListSort = .newest,
+        limit: Int
+    ) -> FetchDescriptor<Article> {
+        let range = effectiveRange(range, selection: selection)
+        let scope = visiblePredicate(
+            selection: selection,
+            altVisible: filter.altVisible,
+            after: justBefore(range.from),
+            through: range.through
+        )
+        let predicate: Predicate<Article>
+        if let display = displayPredicate(filter) {
+            predicate = #Predicate<Article> { scope.evaluate($0) && display.evaluate($0) }
+        } else {
+            predicate = scope
+        }
+        var descriptor = FetchDescriptor(predicate: predicate, sortBy: sortDescriptors(sort))
+        descriptor.fetchLimit = limit
+        descriptor.relationshipKeyPathsForPrefetching = [\.feed]
+        return descriptor
+    }
+
+    /// Hide-read, favourites-only and search as a predicate, or nil when none is on.
+    ///
+    /// Search uses `localizedStandardContains`, which `#Predicate` supports. It is case- and
+    /// diacritic-insensitive, so "cafe" now also finds "café"; the Swift filter it replaces
+    /// was case-insensitive only.
+    nonisolated private static func displayPredicate(_ filter: ListFilter) -> Predicate<Article>? {
+        let query = filter.searchText
+        switch (filter.hideRead, filter.favoritesOnly, query.isEmpty) {
+        case (false, false, true):
+            return nil
+        case (true, false, true):
+            return #Predicate<Article> { !$0.isRead }
+        case (false, true, true):
+            return #Predicate<Article> { $0.isFavorite }
+        case (true, true, true):
+            return #Predicate<Article> { !$0.isRead && $0.isFavorite }
+        case (false, false, false):
+            return #Predicate<Article> {
+                $0.title.localizedStandardContains(query)
+                    || $0.articleDescription?.localizedStandardContains(query) == true
+            }
+        case (true, false, false):
+            return #Predicate<Article> {
+                !$0.isRead && ($0.title.localizedStandardContains(query)
+                    || $0.articleDescription?.localizedStandardContains(query) == true)
+            }
+        case (false, true, false):
+            return #Predicate<Article> {
+                $0.isFavorite && ($0.title.localizedStandardContains(query)
+                    || $0.articleDescription?.localizedStandardContains(query) == true)
+            }
+        case (true, true, false):
+            return #Predicate<Article> {
+                !$0.isRead && $0.isFavorite && ($0.title.localizedStandardContains(query)
+                    || $0.articleDescription?.localizedStandardContains(query) == true)
+            }
+        }
+    }
+
+    // MARK: - List statistics
+
+    /// What a list shows around its rows: the numbers in the filter menu, the category
+    /// chips, and whether its window holds anything at all.
+    nonisolated struct WindowStats: Equatable, Sendable {
+        /// Over the window scoped by selection, not by Alt, before hide-read, favourites
+        /// and search — the same scoping as `Derived.unreadCount`, and for the same reason.
+        var unreadCount = 0
+        var favoritesCount = 0
+        /// Categories with a visible article in the window, ignoring the selection, as
+        /// `Derived.categories`.
+        var categories: Set<String> = []
+        var hasPodcastArticles = false
+        /// The window holds an article visible for the selection and Alt, judged before
+        /// hide-read, favourites and search. Drives `.windowEmptied`.
+        var hasVisibleArticle = false
+    }
+
+    /// Store-wide numbers: the totals in the filter menu, and the empty state's wording.
+    nonisolated struct StoreTotals: Equatable, Sendable {
+        var unread = 0
+        var favorites = 0
+        var hasArticles = false
+        var hasFeeds = false
+    }
+
+    nonisolated struct ListStats: Equatable, Sendable {
+        var window = WindowStats()
+        var totals = StoreTotals()
+    }
+
+    /// Everything a list shows besides its rows, computed on a fresh background context.
+    ///
+    /// Count and one-row queries only: nothing here materialises the window. Run from a
+    /// view's `.task`, never from `body`, and the main thread pays nothing.
+    ///
+    /// - Parameter range: the list's range, or nil when it has none (resolving, empty), in
+    ///   which case only the store totals are filled in.
+    @concurrent nonisolated static func listStats(
+        container: ModelContainer,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        range: ListRange?
+    ) async -> ListStats {
+        #if DEBUG
+        assert(!Thread.isMainThread, "listStats must not run on the main thread")
+        #endif
+        let interval = Perf.begin(.articleCountAggregate, "list stats")
+        defer { Perf.end(interval) }
+
+        let context = ModelContext(container)
+        var stats = ListStats()
+        stats.totals = storeTotals(in: context)
+        if let range {
+            stats.window = windowStats(
+                in: context, selection: selection, altVisible: altVisible, range: range
+            )
+        }
+        return stats
+    }
+
+    nonisolated static func storeTotals(in context: ModelContext) -> StoreTotals {
+        var hasArticleDescriptor = FetchDescriptor<Article>()
+        hasArticleDescriptor.fetchLimit = 1
+        return StoreTotals(
+            unread: (try? context.fetchCount(FetchDescriptor<Article>(predicate: #Predicate { !$0.isRead }))) ?? 0,
+            favorites: (try? context.fetchCount(FetchDescriptor<Article>(predicate: #Predicate { $0.isFavorite }))) ?? 0,
+            hasArticles: !((try? context.fetchIdentifiers(hasArticleDescriptor)) ?? []).isEmpty,
+            hasFeeds: ((try? context.fetchCount(FetchDescriptor<Feed>())) ?? 0) > 0
+        )
+    }
+
+    nonisolated static func windowStats(
+        in context: ModelContext,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        range: ListRange
+    ) -> WindowStats {
+        var stats = WindowStats()
+
+        // Counts: selection only, not Alt (see WindowStats).
+        let counted = effectiveRange(range, selection: selection)
+        let after = justBefore(counted.from)
+        let through = counted.through
+        let scope: Predicate<Article>
+        switch selection {
+        case .all:
+            scope = #Predicate<Article> { $0.publishedDate > after && $0.publishedDate <= through }
+        case .podcasts:
+            scope = #Predicate<Article> {
+                $0.publishedDate > after && $0.publishedDate <= through && $0.audioUrl != nil
+            }
+        case .category(let category):
+            scope = #Predicate<Article> {
+                $0.publishedDate > after && $0.publishedDate <= through
+                    && $0.feed?.category == category
+            }
+        }
+        stats.unreadCount = (try? context.fetchCount(FetchDescriptor<Article>(
+            predicate: #Predicate<Article> { scope.evaluate($0) && !$0.isRead }
+        ))) ?? 0
+        stats.favoritesCount = (try? context.fetchCount(FetchDescriptor<Article>(
+            predicate: #Predicate<Article> { scope.evaluate($0) && $0.isFavorite }
+        ))) ?? 0
+
+        // Chips: over the fetched window, which is every category's (or, for podcasts,
+        // every episode's) — never narrowed to the selection, or the switcher would leave a
+        // single chip and no way back.
+        let windowSelection: ArticleSelection = selection == .podcasts ? .podcasts : .all
+        let windowRange = effectiveRange(range, selection: windowSelection)
+        let windowAfter = justBefore(windowRange.from)
+
+        stats.hasPodcastArticles = exists(
+            visiblePredicate(
+                selection: .podcasts, altVisible: altVisible,
+                after: windowAfter, through: windowRange.through
+            ),
+            in: context
+        )
+
+        let feeds = (try? context.fetch(FetchDescriptor<Feed>())) ?? []
+        for category in Set(feeds.map(\.category)) where isAltCategory(category) == altVisible {
+            let inCategory = visiblePredicate(
+                selection: .category(category), altVisible: altVisible,
+                after: windowAfter, through: windowRange.through
+            )
+            let predicate = windowSelection == .podcasts
+                ? #Predicate<Article> { inCategory.evaluate($0) && $0.audioUrl != nil }
+                : inCategory
+            if exists(predicate, in: context) {
+                stats.categories.insert(category)
+            }
+        }
+
+        stats.hasVisibleArticle = hasVisibleArticle(
+            in: context, selection: selection, altVisible: altVisible, range: range
+        )
+        return stats
+    }
+
+    /// Whether `range` holds an article visible for the selection and Alt. A few rows
+    /// rather than one, rechecked in Swift, for an Alt category in a casing the predicate
+    /// does not spell out (see `resolverRetryLimit`).
+    nonisolated static func hasVisibleArticle(
+        in context: ModelContext,
+        selection: ArticleSelection,
+        altVisible: Bool,
+        range: ListRange
+    ) -> Bool {
+        let range = effectiveRange(range, selection: selection)
+        var descriptor = FetchDescriptor<Article>(
+            predicate: visiblePredicate(
+                selection: selection, altVisible: altVisible,
+                after: justBefore(range.from), through: range.through
+            ),
+            sortBy: [SortDescriptor(\Article.publishedDate, order: .reverse)]
+        )
+        descriptor.fetchLimit = resolverRetryLimit
+        descriptor.relationshipKeyPathsForPrefetching = [\.feed]
+        let candidates = (try? context.fetch(descriptor)) ?? []
+        return candidates.contains {
+            isVisibleOffMain($0, selection: selection, altVisible: altVisible)
+        }
+    }
+
+    /// `isVisible` for background contexts. `hasPodcastAudio` is a computed property and so
+    /// main-actor under this module's default isolation; this reads the stored field.
+    nonisolated static func isVisibleOffMain(
+        _ article: Article,
+        selection: ArticleSelection,
+        altVisible: Bool
+    ) -> Bool {
+        let isAlt = article.feed.map { isAltCategory($0.category) } ?? false
+        guard altVisible ? isAlt : !isAlt else { return false }
+        switch selection {
+        case .all: return true
+        case .podcasts: return article.audioUrl != nil
+        case .category(let category): return article.feed?.category == category
+        }
+    }
+
+    nonisolated private static func exists(_ predicate: Predicate<Article>, in context: ModelContext) -> Bool {
+        var descriptor = FetchDescriptor<Article>(predicate: predicate)
+        descriptor.fetchLimit = 1
+        return !((try? context.fetchIdentifiers(descriptor)) ?? []).isEmpty
     }
 }

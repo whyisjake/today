@@ -30,6 +30,14 @@ struct TodayView: View {
     /// The row currently at the head of the list, so a stale row leaving the screen is
     /// not mistaken for the reader scrolling away from the top.
     @State private var firstRowID: PersistentIdentifier?
+    /// Pages of `ArticleQuery.pageSize` rows the list has asked for. Grows as the reader
+    /// reaches the last row; back to 1 whenever the list becomes a different list.
+    @State private var pageCount = 1
+    /// Counts, chips and store totals, computed off the main thread. See `refreshStats`.
+    @State private var stats = ArticleQuery.ListStats()
+    @State private var hasLoadedStats = false
+    /// Bumped by every store save, so the stats follow syncs and read/favourite toggles.
+    @State private var dataGeneration = 0
     @AppStorage("showAltCategory") private var showAltCategory = false // Global setting for Alt category visibility
     @State private var tapCount = 0
     @AppStorage("fontOption") private var fontOption: FontOption =  .serif
@@ -51,22 +59,22 @@ struct TodayView: View {
 
     /// Chips: "All", the virtual Podcasts entry when the window has audio, then the
     /// categories present in the window plus any custom ones the user has defined.
-    private func categoryChips(_ derived: ArticleQuery.Derived) -> [String] {
-        var feedCategories = derived.categories
+    private func categoryChips(_ windowStats: ArticleQuery.WindowStats) -> [String] {
+        var feedCategories = windowStats.categories
 
         // Custom categories appear even before they have articles.
         for customCategory in categoryManager.customCategories {
             feedCategories.insert(customCategory)
         }
 
-        // derived.categories is already alt-scoped, but custom categories are not.
+        // windowStats.categories is already alt-scoped, but custom categories are not.
         feedCategories = showAltCategory
             ? feedCategories.filter { $0.lowercased() == "alt" }
             : feedCategories.filter { $0.lowercased() != "alt" }
 
         var result = ["All"]
         let podcastsTitle = String(localized: "Podcasts")
-        if derived.hasPodcastArticles {
+        if windowStats.hasPodcastArticles {
             result.append(podcastsTitle)
         }
         // A feed category literally named "Podcasts" (or "All") would duplicate a chip, and
@@ -77,38 +85,55 @@ struct TodayView: View {
         }
     }
 
-    private func activeFilterCount(_ derived: ArticleQuery.Derived) -> Int {
-        showFavoritesOnly ? derived.favoritesCount : derived.unreadCount
+    private func activeFilterCount(_ windowStats: ArticleQuery.WindowStats) -> Int {
+        showFavoritesOnly ? windowStats.favoritesCount : windowStats.unreadCount
     }
 
-    /// Store-wide totals, counted in SQLite rather than by materialising every Article.
-    ///
-    /// Held in @State and refreshed from `.task(id:)` — **never** fetched during body.
-    /// `content(window:)` runs inside `ArticleWindow.body`, the view that owns the `@Query`,
-    /// so a `fetchCount` there touches the context the query observes, invalidates it, and
-    /// re-runs body, which fetches again. Selecting any category chip other than "All"
-    /// brought these counts into the filter menu, and the Today tab froze until iOS killed
-    /// the app. Same failure as `FeedArticlesView.unreadCount` (PR #112).
-    private struct StoreTotals: Equatable {
-        var unread = 0
-        var favorites = 0
-        /// Distinguishes "no articles yet" from "your filters hid everything".
-        var hasArticles = false
-        /// Whether any feed is subscribed, for the empty state's copy.
-        var hasFeeds = false
-    }
-
-    @State private var storeTotals = StoreTotals()
-
-    private func refreshStoreTotals() {
-        let fresh = StoreTotals(
-            unread: (try? modelContext.fetchCount(ArticleQuery.totalCountDescriptor(unreadOnly: true))) ?? 0,
-            favorites: (try? modelContext.fetchCount(ArticleQuery.totalCountDescriptor(unreadOnly: false))) ?? 0,
-            hasArticles: ArticleQuery.storeHasArticles(in: modelContext),
-            hasFeeds: ((try? modelContext.fetchCount(FetchDescriptor<Feed>())) ?? 0) > 0
+    /// What the list is filtered by, all of it applied in the fetch.
+    private var listFilter: ArticleQuery.ListFilter {
+        ArticleQuery.ListFilter(
+            altVisible: showAltCategory,
+            hideRead: hideReadArticles,
+            favoritesOnly: showFavoritesOnly,
+            searchText: searchText
         )
-        // Only write on change, so a refresh can never itself cause another render pass.
-        if fresh != storeTotals { storeTotals = fresh }
+    }
+
+    private var listLimit: Int { ArticleQuery.pageSize * pageCount }
+
+    /// Changes when the list becomes a different list. Paging restarts when it does;
+    /// Load Previous (`daysToLoad`) grows the same list and keeps its pages.
+    private var pagingIdentity: String {
+        "\(selection)|\(listFilter)|\(windowState.listIdentity)"
+    }
+
+    /// Changes whenever the stats could have: a different window or selection, or a save.
+    private var statsKey: String {
+        "\(selection)|\(showAltCategory)|\(String(describing: windowState.listRange(daysToLoad: daysToLoad)))|\(dataGeneration)"
+    }
+
+    /// Counts, chips and store totals, from count queries on a background context.
+    ///
+    /// These used to be derived from the whole window in `body`, which is what made the list
+    /// slow, and the totals were fetched on the main context — which is also what froze the
+    /// Today tab on a category chip, since a fetch during `body` invalidates the query that
+    /// is rendering. Nothing here touches the main context.
+    private func refreshStats() async {
+        // A sync saves in bursts; let one settle before counting. The first load goes at
+        // once so the chips and menu are filled in with the list.
+        if hasLoadedStats {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+        }
+        let fresh = await ArticleQuery.listStats(
+            container: modelContext.container,
+            selection: selection,
+            altVisible: showAltCategory,
+            range: windowState.listRange(daysToLoad: daysToLoad)
+        )
+        guard !Task.isCancelled else { return }
+        hasLoadedStats = true
+        if fresh != stats { stats = fresh }
     }
 
     // Computed property for the dynamic title
@@ -147,13 +172,29 @@ struct TodayView: View {
         // ArticleWindow owns the bounded @Query so the fetch can follow the window state,
         // daysToLoad and the selected category, which live here as @State.
         ArticleWindow(
+            list: windowState.listRange(daysToLoad: daysToLoad).map {
+                ArticleQuery.listDescriptor(
+                    selection: selection, filter: listFilter, range: $0, limit: listLimit
+                )
+            },
             state: windowState,
-            daysToLoad: daysToLoad,
             selection: selection,
             altVisible: showAltCategory,
             onProbeChange: { send(.probeChanged(found: $0)) }
         ) { window in
             content(window: window)
+        }
+        .onChange(of: pagingIdentity) { _, _ in
+            pageCount = 1
+        }
+        .task(id: statsKey) {
+            await refreshStats()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: ModelContext.didSave)
+                .receive(on: DispatchQueue.main)
+        ) { _ in
+            dataGeneration &+= 1
         }
         // The moments the window may move. Each is an event; the state decides whether it
         // means a re-resolve. Nothing here runs from `body`.
@@ -173,22 +214,21 @@ struct TodayView: View {
 
     @ViewBuilder
     private func content(window: [Article]) -> some View {
-        // One pass over the window replaces six independent full-array passes.
-        let derived = Perf.measure(.articleListDerivation, "today: \(window.count) in window") {
-            ArticleQuery.derive(
-                window: window,
-                selection: selection,
-                altVisible: showAltCategory,
-                hideRead: hideReadArticles,
-                favoritesOnly: showFavoritesOnly,
-                searchText: searchText
-            )
+        // The fetch already applied every filter and holds at most one page per page
+        // asked for. This pass only catches an Alt category in a casing the predicate does
+        // not spell out, over at most `listLimit` rows.
+        let filteredArticles = Perf.measure(.articleListDerivation, "today: \(window.count) rows") {
+            window.filter {
+                ArticleQuery.isVisible($0, selection: selection, altVisible: showAltCategory)
+            }
         }
-        let categories = categoryChips(derived)
-        let filteredArticles = derived.visible
+        let windowStats = stats.window
+        let categories = categoryChips(windowStats)
         // "No visible article" for the fallback: category and Alt only, so a list emptied
         // by hide-read, favourites-only or search keeps its own empty state.
-        let windowHasVisibleArticle = derived.hasVisibleArticle
+        let windowHasVisibleArticle = windowStats.hasVisibleArticle
+        // A full last page means there may be more behind it.
+        let hasMoreRows = window.count >= listLimit
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -287,6 +327,13 @@ struct TodayView: View {
                                     firstRowID: $firstRowID,
                                     send: firstRowEvent
                                 ))
+                                .onAppear {
+                                    // The last row asks for the next page.
+                                    if hasMoreRows,
+                                       article.persistentModelID == filteredArticles.last?.persistentModelID {
+                                        pageCount += 1
+                                    }
+                                }
                                 .swipeActions(edge: .leading) {
                                     Button {
                                         toggleRead(article)
@@ -312,9 +359,10 @@ struct TodayView: View {
                                 }
                             }
 
-                            // Load more days button at the bottom. Hidden in the fallback once
-                            // there is no earlier day with articles.
-                            if windowState.canLoadPrevious {
+                            // Load more days button at the bottom, once every row of the
+                            // current range is loaded. Hidden in the fallback once there is no
+                            // earlier day with articles.
+                            if windowState.canLoadPrevious && !hasMoreRows {
                                 Button {
                                     loadMoreDays()
                                 } label: {
@@ -341,6 +389,9 @@ struct TodayView: View {
                         .scrollContentBackground(.hidden)
                         .refreshable {
                             await refreshFeeds()
+                        }
+                        .onAppear {
+                            Perf.markFirstListShown("today")
                         }
                         // A different window is a different list: start it at the top rather
                         // than at the old list's scroll offset. Load Previous keeps the anchor,
@@ -487,11 +538,11 @@ struct TodayView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    filterMenu(derived)
+                    filterMenu(windowStats)
                 }
                 #else
                 ToolbarItem(placement: .primaryAction) {
-                    filterMenu(derived)
+                    filterMenu(windowStats)
                 }
                 ToolbarItem(placement: .navigation) {
                     if syncManager.isSyncInProgress {
@@ -501,16 +552,10 @@ struct TodayView: View {
                 }
                 #endif
             }
-            // Keyed on what the window shows and on sync state, so the totals follow syncs,
-            // new subscriptions and read/favourite toggles without ever being fetched during
-            // body.
-            .task(id: "\(window.count)-\(derived.unreadCount)-\(derived.favoritesCount)-\(syncManager.isSyncInProgress)") {
-                refreshStoreTotals()
-            }
             .confirmationDialog(
                 selectedCategory == "All"
-                    ? "Mark all \(derived.unreadCount) articles as read?"
-                    : "Mark all \(derived.unreadCount) articles in \(selectedCategory) as read?",
+                    ? "Mark all \(windowStats.unreadCount) articles as read?"
+                    : "Mark all \(windowStats.unreadCount) articles in \(selectedCategory) as read?",
                 isPresented: $showMarkAllReadConfirmation,
                 titleVisibility: .visible
             ) {
@@ -531,33 +576,33 @@ struct TodayView: View {
     /// Past those, nothing visible exists, and the copy says which case that is.
     @ViewBuilder
     private var emptyState: some View {
-        if showFavoritesOnly && storeTotals.hasArticles {
+        if showFavoritesOnly && stats.totals.hasArticles {
             ContentUnavailableView(
                 "No Favorites Yet",
                 systemImage: "star",
                 description: Text("Swipe left on articles to add them to favorites.")
             )
-        } else if hideReadArticles && storeTotals.hasArticles {
+        } else if hideReadArticles && stats.totals.hasArticles {
             ContentUnavailableView(
                 "No Unread Articles",
                 systemImage: "checkmark.circle",
                 description: Text("You're all caught up! Tap the filter icon to show read articles.")
             )
-        } else if !searchText.isEmpty && storeTotals.hasArticles {
+        } else if !searchText.isEmpty && stats.totals.hasArticles {
             ContentUnavailableView.search(text: searchText)
         } else {
             ArticleListEmptyContent(
                 emptyCase: .resolve(
-                    hasFeeds: storeTotals.hasFeeds,
+                    hasFeeds: stats.totals.hasFeeds,
                     isSyncing: syncManager.isSyncInProgress,
-                    storeHasArticles: storeTotals.hasArticles
+                    storeHasArticles: stats.totals.hasArticles
                 ),
                 nothingFetchedHint: Text("Nothing has been fetched yet. Pull down to refresh.")
             )
         }
     }
 
-    private func filterMenu(_ derived: ArticleQuery.Derived) -> some View {
+    private func filterMenu(_ windowStats: ArticleQuery.WindowStats) -> some View {
         Menu {
             Section("Read Status") {
                 Button {
@@ -611,11 +656,11 @@ struct TodayView: View {
 
             // Show filtered counts with total in parentheses
             if windowState.fallbackBounds != nil || daysToLoad > 1 || selectedCategory != "All" {
-                Text("\(derived.unreadCount) unread (\(storeTotals.unread) total) • \(derived.favoritesCount) favorites (\(storeTotals.favorites) total)")
+                Text("\(windowStats.unreadCount) unread (\(stats.totals.unread) total) • \(windowStats.favoritesCount) favorites (\(stats.totals.favorites) total)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("\(derived.unreadCount) unread • \(derived.favoritesCount) favorites")
+                Text("\(windowStats.unreadCount) unread • \(windowStats.favoritesCount) favorites")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -623,8 +668,8 @@ struct TodayView: View {
             HStack(spacing: 4) {
                 Image(systemName: (hideReadArticles || showFavoritesOnly) ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 if hideReadArticles || showFavoritesOnly {
-                    if activeFilterCount(derived) > 0 {
-                        Text("\(activeFilterCount(derived))")
+                    if activeFilterCount(windowStats) > 0 {
+                        Text("\(activeFilterCount(windowStats))")
                             .font(.caption2)
                             .fontWeight(.semibold)
                     }

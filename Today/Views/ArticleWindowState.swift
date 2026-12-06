@@ -350,6 +350,56 @@ struct ArticleWindowState: Equatable {
         }
     }
 
+    // MARK: - Paged lists
+
+    /// The compact list's date range, or `nil` when there is no list to show.
+    ///
+    /// Today runs from `daysToLoad` days before the reference date's start of day, with no
+    /// upper bound, as `ArticleQuery.windowDescriptor` always has. The fallback runs from
+    /// its lower bound through its anchor. Built from stored dates, never the clock.
+    func listRange(daysToLoad: Int, calendar: Calendar = .current) -> ArticleQuery.ListRange? {
+        switch mode {
+        case .resolving, .empty:
+            return nil
+        case .today:
+            return ArticleQuery.ListRange(
+                from: ArticleQuery.cutoff(daysToLoad: daysToLoad, now: referenceDate, calendar: calendar),
+                through: .distantFuture
+            )
+        case .latest(let bounds):
+            return ArticleQuery.ListRange(from: bounds.lowerBound, through: bounds.anchor)
+        }
+    }
+
+    /// The sidebar's date range: Today is exactly `daysBack` days before the reference date.
+    ///
+    /// No margin is needed, unlike `rollingListDescriptor`: the cutoff comes from the stored
+    /// reference date, which is what `rollingWindowArticles` re-applied in Swift anyway.
+    func rollingListRange(daysBack: Int, calendar: Calendar = .current) -> ArticleQuery.ListRange? {
+        switch mode {
+        case .resolving, .empty:
+            return nil
+        case .today:
+            return ArticleQuery.ListRange(
+                from: Self.rollingWindowStart(daysBack: daysBack, now: referenceDate, calendar: calendar),
+                through: .distantFuture
+            )
+        case .latest(let bounds):
+            return ArticleQuery.ListRange(from: bounds.lowerBound, through: bounds.anchor)
+        }
+    }
+
+    /// A key that changes when the list becomes a different list, as opposed to the same
+    /// list grown by Load Previous. Paging restarts when it changes.
+    var listIdentity: String {
+        switch mode {
+        case .resolving: return "resolving"
+        case .empty: return "empty"
+        case .today: return "today@\(referenceDate.timeIntervalSinceReferenceDate)"
+        case .latest(let bounds): return "latest@\(bounds.anchor.timeIntervalSinceReferenceDate)"
+        }
+    }
+
     // MARK: - Rolling window (sidebar)
 
     /// Lower bound of a rolling normal window: exactly `daysBack` days before `now`, with

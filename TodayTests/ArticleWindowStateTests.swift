@@ -1060,21 +1060,4 @@ final class ArticleWindowStateTests: XCTestCase {
         // Articles exist but none is visible (all Alt, say): a sync is not a first sync.
         XCTAssertEqual(Case.resolve(hasFeeds: true, isSyncing: true, storeHasArticles: true), .nothingFetched)
     }
-
-    func testLaunchAutoSelectWaitsForTheFirstResolvedWindowAndItsRows() {
-        typealias Launch = SidebarLaunchAutoSelect
-        XCTAssertEqual(Launch.decide(mode: .resolving, hasRows: false, hasSelection: false), .wait)
-        XCTAssertEqual(Launch.decide(mode: .today, hasRows: false, hasSelection: false), .wait)
-        XCTAssertEqual(Launch.decide(mode: .today, hasRows: true, hasSelection: false), .selectFirst)
-        XCTAssertEqual(Launch.decide(mode: latestState().mode, hasRows: true, hasSelection: false), .selectFirst)
-    }
-
-    func testLaunchAutoSelectClosesOnEmptyOrAnExistingSelectionSoALaterWindowCannotSelect() {
-        typealias Launch = SidebarLaunchAutoSelect
-        // Opening on an empty store: the articles that arrive later are a window change.
-        XCTAssertEqual(Launch.decide(mode: .empty, hasRows: false, hasSelection: false), .close)
-        // The reader got there first.
-        XCTAssertEqual(Launch.decide(mode: .today, hasRows: true, hasSelection: true), .close)
-        XCTAssertEqual(Launch.decide(mode: .resolving, hasRows: false, hasSelection: true), .close)
-    }
 }

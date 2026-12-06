@@ -38,32 +38,11 @@ struct ArticleWindow<Content: View>: View {
     private let content: ([Article]) -> Content
 
     /// - Parameters:
-    ///   - state: decides the list's window and what, if anything, the probe looks for.
-    ///   - daysToLoad: how far a Today window reaches back. Ignored in the fallback,
-    ///     which widens by its own lower bound.
+    ///   - list: the list's fetch — `ArticleQuery.listDescriptor`, paged and with every
+    ///     filter applied — or `nil` when the state has no list to show.
+    ///   - state: decides what, if anything, the probe looks for.
     ///   - onProbeChange: called with the probe's first result and again whenever it
     ///     starts or stops finding a row. Forward it to the state as `.probeChanged`.
-    init(
-        state: ArticleWindowState,
-        daysToLoad: Int,
-        selection: ArticleSelection,
-        altVisible: Bool,
-        onProbeChange: @escaping (Bool) -> Void,
-        @ViewBuilder content: @escaping ([Article]) -> Content
-    ) {
-        self.init(
-            list: state.listDescriptor(selection: selection, daysToLoad: daysToLoad),
-            state: state,
-            selection: selection,
-            altVisible: altVisible,
-            onProbeChange: onProbeChange,
-            content: content
-        )
-    }
-
-    /// For a surface that builds its own list fetch, as the sidebar does for its rolling
-    /// window. `list` is `nil` when the state has no list to show. The probe still comes
-    /// from the state.
     init(
         list: FetchDescriptor<Article>?,
         state: ArticleWindowState,

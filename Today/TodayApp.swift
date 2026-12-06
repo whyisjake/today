@@ -64,6 +64,7 @@ struct TodayApp: App {
     }()
 
     init() {
+        Perf.markLaunchStarted()
         let initInterval = Perf.begin(.appInit)
         defer { Perf.end(initInterval) }
 
