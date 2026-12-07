@@ -16,9 +16,9 @@ class DatabaseMigration {
     /// the main actor. `UserDefaults` is documented as thread-safe but is not `Sendable`,
     /// so plain `nonisolated` is not accepted.
     nonisolated(unsafe) private let userDefaults = UserDefaults.standard
-    private let texturizerMigrationKey = "hasRunTexturizerMigration_v1"
-    private let categoryMigrationKey = "hasRunCategoryMigration_v1"
-    private let deduplicateFeedsMigrationKey = "hasRunDeduplicateFeedsMigration_v2"
+    nonisolated static let texturizerMigrationKey = "hasRunTexturizerMigration_v1"
+    nonisolated static let categoryMigrationKey = "hasRunCategoryMigration_v1"
+    nonisolated static let deduplicateFeedsMigrationKey = "hasRunDeduplicateFeedsMigration_v2"
     private let derivedFieldsBackfillKey = "hasCompletedDerivedArticleFieldsBackfill_v1"
 
     /// Rows per batch. Bounded so a large store is worked through incrementally rather than
@@ -27,6 +27,23 @@ class DatabaseMigration {
     private let derivedFieldsBatchSize = 1_000
 
     private init() {}
+
+    /// Mark the main-actor migrations done for a store that starts out with no feeds.
+    ///
+    /// They exist to upgrade data written by older versions: texturize articles saved before
+    /// parsing did it, title-case categories stored in lowercase, merge duplicate feeds. A new
+    /// install has none of that — articles are texturized as they are parsed and the default
+    /// feeds are created with their final categories — yet the migrations ran anyway on the
+    /// first launch, three seconds in, and held the main thread for 942 ms on a 14-feed
+    /// install while the first articles were arriving.
+    ///
+    /// Call before the first feeds are inserted. The off-main derived-field backfill keeps
+    /// its own flag: it costs the main thread nothing.
+    nonisolated static func markFreshStoreMigrated(defaults: UserDefaults = .standard) {
+        for key in [texturizerMigrationKey, categoryMigrationKey, deduplicateFeedsMigrationKey] {
+            defaults.set(true, forKey: key)
+        }
+    }
 
     // MARK: - Derived article fields
 
@@ -224,7 +241,7 @@ class DatabaseMigration {
     /// Migrate existing articles to apply texturization
     private func texturizExistingArticles(modelContext: ModelContext) async {
         // Check if migration already ran
-        guard !userDefaults.bool(forKey: texturizerMigrationKey) else {
+        guard !userDefaults.bool(forKey: Self.texturizerMigrationKey) else {
             print("Texturizer migration already completed, skipping")
             return
         }
@@ -274,7 +291,7 @@ class DatabaseMigration {
             try? modelContext.save()
 
             // Mark migration as complete
-            userDefaults.set(true, forKey: texturizerMigrationKey)
+            userDefaults.set(true, forKey: Self.texturizerMigrationKey)
 
             print("Texturizer migration completed: \(migratedCount) articles updated")
         }
@@ -283,7 +300,7 @@ class DatabaseMigration {
     /// Migrate existing feed categories from lowercase to title case
     private func titleCaseFeedCategories(modelContext: ModelContext) async {
         // Check if migration already ran
-        guard !userDefaults.bool(forKey: categoryMigrationKey) else {
+        guard !userDefaults.bool(forKey: Self.categoryMigrationKey) else {
             print("Category migration already completed, skipping")
             return
         }
@@ -324,7 +341,7 @@ class DatabaseMigration {
             try? modelContext.save()
 
             // Mark migration as complete
-            userDefaults.set(true, forKey: categoryMigrationKey)
+            userDefaults.set(true, forKey: Self.categoryMigrationKey)
 
             print("Category migration completed: \(migratedCount) feeds updated")
         }
@@ -333,7 +350,7 @@ class DatabaseMigration {
     /// Remove duplicate feeds created by OPML sync bug.
     /// Keeps the oldest feed (most articles/history) and deletes newer duplicates.
     private func deduplicateFeeds(modelContext: ModelContext) async {
-        guard !userDefaults.bool(forKey: deduplicateFeedsMigrationKey) else {
+        guard !userDefaults.bool(forKey: Self.deduplicateFeedsMigrationKey) else {
             print("Deduplicate feeds migration already completed, skipping")
             return
         }
@@ -373,7 +390,7 @@ class DatabaseMigration {
 
             try? modelContext.save()
 
-            userDefaults.set(true, forKey: deduplicateFeedsMigrationKey)
+            userDefaults.set(true, forKey: Self.deduplicateFeedsMigrationKey)
 
             print("Feed deduplication completed: removed \(deletedCount) duplicate feeds")
         }

@@ -672,6 +672,13 @@ nonisolated enum StaleStoreHarness {
 
     guard isEmpty else { return }
 
+    // A store with no feeds has nothing for the upgrade migrations to do. Marked before the
+    // feeds go in, so the batch three seconds after launch skips them.
+    DatabaseMigration.markFreshStoreMigrated()
+
+    // Categories as the category migration would leave them: it title-cases "news", "tech"
+    // and "social" (and three names not used here) and leaves the rest alone. It no longer
+    // runs on a fresh install, so the defaults are written in their final form.
     let defaultFeeds: [(String, String, String)] = [
         ("Jake Spurlock", "https://jakespurlock.com/feed/", "personal"),
         ("Matt Mullenweg", "https://ma.tt/feed/", "personal"),
@@ -681,12 +688,12 @@ nonisolated enum StaleStoreHarness {
         ("Hacker News", "https://news.ycombinator.com/rss", "technology"),
         ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index", "technology"),
         ("Daring Fireball", "https://daringfireball.net/feeds/main", "technology"),
-        ("The New York Times", "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", "news"),
-        ("NPR", "https://feeds.npr.org/1001/rss.xml", "news"),
-        ("r/politics", "https://www.reddit.com/r/politics.rss", "news"),
-        ("r/TodayRSS", "https://www.reddit.com/r/TodayRSS.rss", "tech"),
-        ("r/itookapicture", "https://www.reddit.com/r/itookapicture.rss", "social"),
-        ("r/astrophotography", "https://www.reddit.com/r/astrophotography.rss", "social"),
+        ("The New York Times", "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", "News"),
+        ("NPR", "https://feeds.npr.org/1001/rss.xml", "News"),
+        ("r/politics", "https://www.reddit.com/r/politics.rss", "News"),
+        ("r/TodayRSS", "https://www.reddit.com/r/TodayRSS.rss", "Tech"),
+        ("r/itookapicture", "https://www.reddit.com/r/itookapicture.rss", "Social"),
+        ("r/astrophotography", "https://www.reddit.com/r/astrophotography.rss", "Social"),
     ]
 
     // Insert and save on a background context — avoids blocking the main thread
