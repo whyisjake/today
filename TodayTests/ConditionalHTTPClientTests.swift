@@ -123,20 +123,13 @@ class MockURLProtocol: URLProtocol {
                 wasRedirectedTo: newRequest,
                 redirectResponse: redirectResponse
             )
-
-            // Now send the final response from the redirect URL
-            if let finalMock = MockURLProtocol.mockResponses[redirectURL] {
-                let finalResponse = HTTPURLResponse(
-                    url: redirectURL,
-                    statusCode: finalMock.statusCode,
-                    httpVersion: "HTTP/1.1",
-                    headerFields: finalMock.headers
-                )!
-                client?.urlProtocol(self, didReceive: finalResponse, cacheStoragePolicy: .notAllowed)
-                if let data = finalMock.data {
-                    client?.urlProtocol(self, didLoad: data)
-                }
-            }
+            // Stop here. URLSession follows the redirect with a new request — a new instance
+            // of this protocol, which serves `redirectURL`'s mock. This instance used to go on
+            // to deliver that response and finish as well, so the task could be completed
+            // twice: `data(for:)` resumed its continuation twice and trapped (EXC_BREAKPOINT
+            // in NSURLSession.data(for:delegate:)), crashing the test host at random during
+            // test302TemporaryRedirect.
+            return
         } else {
             // Normal response without redirect
             let response = HTTPURLResponse(
