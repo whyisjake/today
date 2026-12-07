@@ -91,6 +91,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
     private let nowPlayingUpdateInterval: TimeInterval = 1.0 // Update at most once per second
 
     override private init() {
+        Perf.launchMilestone("podcast player init")
         super.init()
 
         // Restore saved playback rate
@@ -104,6 +105,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         // (ContentView), and activating .playback would interrupt the user's music or
         // podcast. The session is claimed in play()/resume() and released in stop().
         setupAppLifecycleObservers()
+        Perf.launchMilestone("podcast player ready")
     }
 
     private func setupAppLifecycleObservers() {

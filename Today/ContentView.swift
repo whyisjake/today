@@ -38,7 +38,12 @@ struct ContentView: View {
         return height
     }
 
+    init() {
+        Perf.launchMilestone("content view created")
+    }
+
     var body: some View {
+        let _ = Perf.launchMilestone("content view body")
         Group {
             #if os(macOS)
             // Mac always uses sidebar layout

@@ -25,7 +25,15 @@ class ArticleAudioPlayer: NSObject, ObservableObject {
     }
     static let shared = ArticleAudioPlayer()
 
-    private let synthesizer = AVSpeechSynthesizer()
+    /// Created on first use, not with the player. The player is a `@StateObject` of
+    /// `ContentView`, so it is built before the first frame; an `AVSpeechSynthesizer` loads
+    /// the speech system when created, which is slow and was on the launch path for a
+    /// feature most launches never touch.
+    private lazy var synthesizer: AVSpeechSynthesizer = {
+        let synthesizer = AVSpeechSynthesizer()
+        synthesizer.delegate = self
+        return synthesizer
+    }()
     
     // Playback rate limits
     private static let minPlaybackRate: Float = 0.3
@@ -47,9 +55,10 @@ class ArticleAudioPlayer: NSObject, ObservableObject {
     private var cachedArtworkArticleId: PersistentIdentifier?
 
     override private init() {
+        Perf.launchMilestone("speech player init")
         super.init()
-        synthesizer.delegate = self
         setupRemoteCommandCenter()
+        Perf.launchMilestone("speech player ready")
     }
 
     // MARK: - Audio Session Configuration
