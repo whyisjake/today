@@ -185,6 +185,7 @@ struct SidebarContentView: View {
     }
 
     var body: some View {
+        let _ = Perf.launchMilestone("sidebar content body")
         ArticleWindow(
             list: listRange.map {
                 ArticleQuery.listDescriptor(
@@ -413,6 +414,7 @@ struct SidebarSplitView: View {
     }
 
     var body: some View {
+        let _ = Perf.launchMilestone("split view body")
         // Derived once per pass: the Today column, the detail column's previous and next,
         // and the emptied-window check below all read the same rows.
         let rows = recentArticles
@@ -636,6 +638,7 @@ struct SidebarSplitView: View {
 
     @ViewBuilder
     private var sidebarList: some View {
+        let _ = Perf.launchMilestone("sidebar feed list (\(feeds.count) feeds)")
         #if os(macOS)
         // On macOS, use manual selection to avoid system highlight overlay
         List {
@@ -925,6 +928,7 @@ struct ArticleListColumn: View {
     }
 
     var body: some View {
+        let _ = Perf.launchMilestone("list column body (\(articles.count) rows)")
         articleList
             .navigationTitle(title)
             .searchable(text: activeControls.searchText, prompt: "Search articles")

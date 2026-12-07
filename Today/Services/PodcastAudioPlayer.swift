@@ -100,7 +100,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
             playbackRate = savedRate
         }
 
-        setupRemoteCommandCenter()
+        // Remote commands are registered on first playback; see registerRemoteCommandsIfNeeded.
         // Don't touch the audio session here: this singleton is created at launch
         // (ContentView), and activating .playback would interrupt the user's music or
         // podcast. The session is claimed in play()/resume() and released in stop().
@@ -144,7 +144,23 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
 
     // MARK: - Audio Session Configuration
 
+    /// Lock-screen and headphone controls, registered the first time something plays.
+    ///
+    /// Registering them in `init` cost 2.9 s of launch on an iPad: the first
+    /// `MPRemoteCommandCenter.shared()` connects to the system media service synchronously,
+    /// and this player is built before `ContentView`'s first frame. The controls only do
+    /// anything once playback has started, and registering both players' handlers at launch
+    /// meant a lock-screen Play reached both of them.
+    private var hasRegisteredRemoteCommands = false
+
+    private func registerRemoteCommandsIfNeeded() {
+        guard !hasRegisteredRemoteCommands else { return }
+        hasRegisteredRemoteCommands = true
+        setupRemoteCommandCenter()
+    }
+
     private func setupAudioSession() {
+        registerRemoteCommandsIfNeeded()
         #if os(iOS)
         do {
             // Use .playback category for audio playback (allows background playback)

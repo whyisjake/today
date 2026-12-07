@@ -57,13 +57,28 @@ class ArticleAudioPlayer: NSObject, ObservableObject {
     override private init() {
         Perf.launchMilestone("speech player init")
         super.init()
-        setupRemoteCommandCenter()
         Perf.launchMilestone("speech player ready")
     }
 
     // MARK: - Audio Session Configuration
 
+    /// Lock-screen and headphone controls, registered the first time something plays.
+    ///
+    /// Registering them in `init` cost 2.9 s of launch on an iPad: the first
+    /// `MPRemoteCommandCenter.shared()` connects to the system media service synchronously,
+    /// and this player is built before `ContentView`'s first frame. The controls only do
+    /// anything once playback has started, and registering both players' handlers at launch
+    /// meant a lock-screen Play reached both of them.
+    private var hasRegisteredRemoteCommands = false
+
+    private func registerRemoteCommandsIfNeeded() {
+        guard !hasRegisteredRemoteCommands else { return }
+        hasRegisteredRemoteCommands = true
+        setupRemoteCommandCenter()
+    }
+
     private func configureAudioSessionForPlayback() {
+        registerRemoteCommandsIfNeeded()
         #if os(iOS)
         do {
             // Use .playback category for text-to-speech (allows background playback)

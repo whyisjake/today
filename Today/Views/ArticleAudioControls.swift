@@ -215,6 +215,7 @@ struct MiniAudioPlayer: View {
     }
 
     var body: some View {
+        let _ = Perf.launchMilestone("mini player body")
         VStack(spacing: 0) {
             // Show TTS mini player
             if let article = audioPlayer.currentArticle,
