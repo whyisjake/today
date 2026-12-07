@@ -67,6 +67,7 @@ struct TodayApp: App {
         Perf.markLaunchStarted()
         let initInterval = Perf.begin(.appInit)
         defer { Perf.end(initInterval) }
+        defer { Perf.launchMilestone("app init done") }
 
         // Hand the container to the sync manager before anything can trigger a sync. iOS can
         // launch the app straight into the background to run the refresh task, and then no

@@ -788,6 +788,7 @@ struct TodayView: View {
             daysToLoad = 1
         }
         windowState = next
+        Perf.launchMilestone("today window resolved: \(String(describing: next.mode))")
     }
 
     private func resetToToday() {

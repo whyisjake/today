@@ -76,6 +76,9 @@ struct ArticleWindow<Content: View>: View {
             .onChange(of: probeFound, initial: true) { _, found in
                 onProbeChange(found)
             }
+            .onChange(of: articles.count, initial: true) { _, count in
+                if count > 0 { Perf.launchMilestone("first rows fetched (\(count))") }
+            }
     }
 
     // A @Query cannot be optional, so "no list" and "no probe" are queries over a date
@@ -106,6 +109,7 @@ struct ArticleWindowEvents: ViewModifier {
     func body(content: Content) -> some View {
         content
             .task {
+                Perf.launchMilestone("window events started")
                 if syncManager.isSyncInProgress {
                     send(.syncStarted(now: .now))
                 }

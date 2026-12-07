@@ -56,6 +56,7 @@ struct ContentView: View {
         .preferredColorScheme(appearanceMode.colorScheme)
         .tint(accentColor.color)
         .onAppear {
+            Perf.launchMilestone("content view appeared")
             // Pre-warm WebView pool for faster article loading
             _ = WebViewPool.shared
         }
@@ -275,6 +276,7 @@ struct SidebarContentView: View {
         if next != windowState {
             windowState = next
         }
+        Perf.launchMilestone("sidebar window resolved: \(String(describing: next.mode))")
     }
 
     /// In "Latest from <date>", the previous day that has visible articles.

@@ -235,6 +235,7 @@ nonisolated enum Perf {
 
     private static let launchLock = NSLock()
     nonisolated(unsafe) private static var launchInterval: Interval?
+    nonisolated(unsafe) private static var launchStarted: ContinuousClock.Instant?
     nonisolated(unsafe) private static var hasShownFirstList = false
 
     /// Start of `launch-to-first-list`. Called first thing in `TodayApp.init`.
@@ -242,7 +243,24 @@ nonisolated enum Perf {
         launchLock.withLock {
             guard launchInterval == nil, !hasShownFirstList else { return }
             launchInterval = begin(.launchToFirstList)
+            launchStarted = .now
         }
+    }
+
+    /// A step on the way to the first list, logged as time since launch:
+    /// `🚀 launch +812ms: window resolved`. Silent once the first list has been shown, so
+    /// the same call sites cost nothing for the rest of the session.
+    static func launchMilestone(_ name: @autoclosure () -> String) {
+        let started: ContinuousClock.Instant? = launchLock.withLock {
+            hasShownFirstList ? nil : launchStarted
+        }
+        guard let started else { return }
+        let elapsed = ContinuousClock.Instant.now - started
+        let ms = Double(elapsed.components.attoseconds) / 1e15
+            + Double(elapsed.components.seconds) * 1000
+        let label = name()
+        signposter.emitEvent("launch-milestone", "\(label, privacy: .public)")
+        logger.info("🚀 launch +\(ms, format: .fixed(precision: 0))ms: \(label, privacy: .public)")
     }
 
     /// End of `launch-to-first-list`, from whichever list first appears with rows. Only
