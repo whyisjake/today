@@ -12,6 +12,9 @@ import NaturalLanguage
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
+import os
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "AIService")
 
 class AIService {
     static let shared = AIService()
@@ -87,23 +90,21 @@ class AIService {
         // Initialize session if Apple Intelligence is available (iOS 26+)
         if #available(iOS 26.0, macOS 26.0, *) {
             #if canImport(FoundationModels)
-            print("🧠 AIService: FoundationModels can be imported")
             let model = SystemLanguageModel.default
             systemModelStorage = model
-            print("🧠 AIService: SystemLanguageModel.default = \(String(describing: model))")
-            print("🧠 AIService: isAvailable = \(model.isAvailable)")
+            logger.debug("SystemLanguageModel.default = \(String(describing: model), privacy: .public)")
             if model.isAvailable {
                 let newSession = LanguageModelSession()
                 sessionStorage = newSession
-                print("🧠 AIService: LanguageModelSession created successfully")
+                logger.info("Apple Intelligence available; LanguageModelSession created")
             } else {
-                print("⚠️ AIService: SystemLanguageModel not available - \(model.availability)")
+                logger.info("SystemLanguageModel not available: \(String(describing: model.availability), privacy: .public)")
             }
             #else
-            print("⚠️ AIService: FoundationModels cannot be imported")
+            logger.info("FoundationModels cannot be imported")
             #endif
         } else {
-            print("⚠️ AIService: iOS version < 26.0")
+            logger.info("Apple Intelligence needs iOS/macOS 26.0 or later")
         }
     }
 
@@ -159,7 +160,7 @@ class AIService {
                     let summary = try await generateAISummary(articles: articles, session: session)
                     return summary
                 } catch {
-                    print("Apple Intelligence summarization failed: \(error.localizedDescription)")
+                    logger.error("Apple Intelligence summarization failed: \(error.localizedDescription, privacy: .public)")
                     // Fall through to basic analysis
                 }
             }
@@ -381,7 +382,7 @@ class AIService {
                             usedAI = true
                         } catch {
                             // Silently fall back to static intro
-                            print("AI intro generation failed: \(error.localizedDescription)")
+                            logger.notice("AI intro generation failed: \(error.localizedDescription, privacy: .public)")
                         }
                     }
                     #endif
@@ -389,7 +390,7 @@ class AIService {
 
                 // Log static intro if AI wasn't used
                 if !usedAI {
-                    print("📝 Static intro for [\(category)] '\(article.title)': \"\(intro)\"")
+                    logger.debug("Static intro for [\(String(describing: category), privacy: .public)] '\(article.title, privacy: .public)': \"\(intro, privacy: .public)\"")
                 }
 
                 newsletter += intro
@@ -495,22 +496,18 @@ class AIService {
         do {
             return try await generateNewsletterIntro(for: category, articleTitle: articleTitle, articleContent: articleContent, session: freshSession)
         } catch {
-            print("⚠️ AI intro generation failed: \(error.localizedDescription)")
+            logger.error("AI intro generation failed: \(error.localizedDescription, privacy: .public)")
 
             // Log feedback for safety guardrail issues
             if error.localizedDescription.contains("Safety guardrails") {
-                print("🚨 Safety guardrails triggered for intro generation")
-                print("   Category: \(category)")
-                print("   Article: \(articleTitle)")
-                print("   Content snippet: \(String(articleContent.prefix(100)))")
+                logger.error("Safety guardrails triggered for intro generation. Category: \(String(describing: category), privacy: .public); article: \(articleTitle, privacy: .public); content snippet: \(String(articleContent.prefix(100)), privacy: .public)")
 
                 // Export feedback attachment
                 let feedbackAttachment = freshSession.logFeedbackAttachment(
                     sentiment: .negative,
                     issues: []
                 )
-                print("📎 Feedback attachment created: \(feedbackAttachment)")
-                print("   Please file feedback at https://feedbackassistant.apple.com")
+                logger.error("Feedback attachment created: \(String(describing: feedbackAttachment), privacy: .public). File feedback at https://feedbackassistant.apple.com")
             }
 
             return nil
@@ -570,7 +567,7 @@ class AIService {
             let response = try await freshSession.respond(to: prompt)
             var content = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            print("📰 AI Response for header:\n\(content)")
+            logger.debug("AI response for header:\n\(content, privacy: .public)")
 
             // Strip ALL markdown formatting before parsing (AI keeps adding it)
             content = content.replacingOccurrences(of: "**", with: "")
@@ -608,24 +605,23 @@ class AIService {
             // Combine title (bold) and subtitle (italic only)
             let fullTitle = subtitle.isEmpty ? "**\(title)**" : "**\(title)**\n*\(subtitle)*"
 
-            print("📰 Generated newsletter header - Title: '\(title)', Subtitle: '\(subtitle)', Intro: '\(intro.prefix(50))...'")
+            logger.debug("Generated newsletter header - title: '\(title, privacy: .public)', subtitle: '\(subtitle, privacy: .public)', intro: '\(String(intro.prefix(50)), privacy: .public)...'")
 
             return (fullTitle, intro)
         } catch {
-            print("⚠️ AI header generation failed: \(error.localizedDescription)")
+            logger.error("AI header generation failed: \(error.localizedDescription, privacy: .public)")
 
             // Log feedback for safety guardrail issues
             if error.localizedDescription.contains("Safety guardrails") {
-                print("🚨 Safety guardrails triggered for newsletter header generation")
-                print("   Articles: \(articles.prefix(3).map { $0.title }.joined(separator: "; "))")
+                let titles = articles.prefix(3).map { $0.title }.joined(separator: "; ")
+                logger.error("Safety guardrails triggered for newsletter header generation. Articles: \(titles, privacy: .public)")
 
                 // Export feedback attachment
                 let feedbackAttachment = freshSession.logFeedbackAttachment(
                     sentiment: .negative,
                     issues: []
                 )
-                print("📎 Feedback attachment created: \(feedbackAttachment)")
-                print("   Please file feedback at https://feedbackassistant.apple.com")
+                logger.error("Feedback attachment created: \(String(describing: feedbackAttachment), privacy: .public). File feedback at https://feedbackassistant.apple.com")
             }
 
             return nil
@@ -661,7 +657,7 @@ class AIService {
         let intro = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Log generated intro for debugging
-        print("📝 Generated intro for [\(category)] '\(articleTitle)': \"\(intro)\"")
+        logger.debug("Generated intro for [\(String(describing: category), privacy: .public)] '\(articleTitle, privacy: .public)': \"\(intro, privacy: .public)\"")
 
         return intro
     }
@@ -776,7 +772,7 @@ class AIService {
                     )
                     return result
                 } catch {
-                    print("Apple Intelligence response failed: \(error.localizedDescription)")
+                    logger.error("Apple Intelligence response failed: \(error.localizedDescription, privacy: .public)")
                     // Fall through to pattern-based responses
                 }
             }

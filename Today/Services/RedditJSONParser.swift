@@ -6,6 +6,10 @@
 //
 
 import Foundation
+import os
+
+/// `nonisolated`: the parser runs off the main actor, and a main-actor logger would hop it back on.
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "RedditJSONParser")
 
 // MARK: - Reddit Comment Model
 
@@ -120,10 +124,10 @@ nonisolated class RedditJSONParser {
             }
             return count
         }
-        let totalCommentCount = countAllComments(comments)
 
-        print("📊 [Parser] Parsed \(totalParsed) top-level, kept \(comments.count), filtered \(filteredCount)")
-        print("📊 [Parser] Total comments including nested: \(totalCommentCount)")
+        // Debug level: the arguments, the recursive count included, are only evaluated when
+        // debug logging is enabled.
+        logger.debug("Parsed \(totalParsed) top-level comments, kept \(comments.count), filtered \(filteredCount); \(countAllComments(comments)) including nested")
         return (post, comments)
     }
 
@@ -300,7 +304,9 @@ nonisolated class RedditJSONParser {
         // Filter out AutoModerator and deleted comments
         let cleanAuthor = author.trimmingCharacters(in: .whitespaces).lowercased()
         if cleanAuthor == "automoderator" || cleanAuthor == "[deleted]" {
-            print("🔴 [Parser] Filtering out comment from '\(author)' (cleaned: '\(cleanAuthor)') at depth \(depth)")
+            #if DEBUG
+            logger.debug("Filtering out comment from '\(cleanAuthor, privacy: .public)' at depth \(depth)")
+            #endif
             return nil
         }
 

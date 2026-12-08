@@ -7,6 +7,9 @@
 
 import Foundation
 import OutcastID3
+import os
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "ID3Chapters")
 
 #if os(iOS)
 import UIKit
@@ -69,7 +72,7 @@ class ID3ChapterService {
               headerData[1] == 0x44, // 'D'
               headerData[2] == 0x33  // '3'
         else {
-            print("📖 No ID3v2 tag found at start of file")
+            logger.debug("No ID3v2 tag found at start of file")
             return []
         }
 
@@ -83,12 +86,12 @@ class ID3ChapterService {
         // Validate size to prevent excessive tag requests
         // The size value is from syncsafe integer parsing and cannot be negative
         guard size <= Self.maxTagSize else {
-            print("📖 Excessive ID3 tag size from header: \(size) bytes (max: \(Self.maxTagSize))")
+            logger.notice("Excessive ID3 tag size from header: \(size) bytes (max: \(Self.maxTagSize))")
             return []
         }
 
         let totalTagSize = size + Self.id3HeaderSize
-        print("📖 ID3v2 tag size: \(totalTagSize) bytes (\(totalTagSize / 1024) KB)")
+        logger.debug("ID3v2 tag size: \(totalTagSize) bytes (\(totalTagSize / 1024) KB)")
 
         // Fetch just the ID3 tag data
         let tagData: Data
@@ -97,10 +100,10 @@ class ID3ChapterService {
             tagRequest.setValue("bytes=0-\(totalTagSize - 1)", forHTTPHeaderField: "Range")
             let (data, _) = try await URLSession.shared.data(for: tagRequest)
             tagData = data
-            print("📖 Downloaded ID3 tag only (range request)")
+            logger.debug("Downloaded ID3 tag only (range request)")
         } else {
             // Server doesn't support range requests - check file size first
-            print("📖 Server doesn't support range requests, checking file size")
+            logger.debug("Server doesn't support range requests, checking file size")
             
             // Make a HEAD request to get the file size
             do {
@@ -113,26 +116,25 @@ class ID3ChapterService {
                    let contentLengthStr = httpResponse.value(forHTTPHeaderField: "Content-Length"),
                    let contentLength = Int64(contentLengthStr) {
                     let fileSizeMB = contentLength / Self.bytesToMB
-                    print("📖 File size: \(contentLength) bytes (\(fileSizeMB) MB)")
+                    logger.debug("File size: \(contentLength) bytes (\(fileSizeMB) MB)")
                     
                     guard contentLength <= Self.maxFullDownloadSize else {
-                        print("📖 File too large (\(fileSizeMB) MB) to download without range support. Maximum: \(Self.maxFullDownloadSizeMB) MB")
+                        logger.notice("File too large (\(fileSizeMB) MB) to download without range support. Maximum: \(Self.maxFullDownloadSizeMB) MB")
                         return []
                     }
                 } else {
                     // Unable to determine file size - abort to prevent potential memory issues
-                    print("📖 Unable to determine file size, aborting download to prevent potential memory issues")
-                    print("📖 Chapters require either range request support or a Content-Length header")
+                    logger.notice("Unable to determine file size; chapters need range request support or a Content-Length header")
                     return []
                 }
                 
                 // Download the full file
-                print("📖 Downloading full file")
+                logger.debug("Downloading full file")
                 let (localURL, _) = try await URLSession.shared.download(from: url)
                 defer { try? FileManager.default.removeItem(at: localURL) }
                 return try extractChaptersFromLocalFile(at: localURL)
             } catch {
-                print("📖 HEAD request failed: \(error.localizedDescription)")
+                logger.error("HEAD request failed: \(error.localizedDescription, privacy: .public)")
                 return []
             }
         }
@@ -160,7 +162,7 @@ class ID3ChapterService {
         for frame in id3Tag.tag.frames {
             if let tocFrame = frame as? OutcastID3.Frame.TableOfContentsFrame {
                 tableOfContents = tocFrame.childElementIds
-                print("📖 ID3: Found TOC with \(tableOfContents.count) chapters")
+                logger.debug("Found TOC with \(tableOfContents.count) chapters")
             }
         }
 
@@ -169,12 +171,11 @@ class ID3ChapterService {
             if let chapterFrame = frame as? OutcastID3.Frame.ChapterFrame {
                 let chapter = parseChapterFrame(chapterFrame)
                 chapters.append(chapter)
-                let hasUrl = chapter.url != nil ? "🔗" : ""
-                let hasImage = chapter.image != nil ? "🖼️" : ""
-                print("📖 ID3: Found chapter '\(chapter.title)' at \(formatTime(chapter.startTime)) \(hasUrl)\(hasImage)")
-                if let url = chapter.url {
-                    print("   └─ URL: \(url)")
-                }
+                #if DEBUG
+                let hasUrl = chapter.url != nil ? " url=\(chapter.url ?? "")" : ""
+                let hasImage = chapter.image != nil ? " image" : ""
+                logger.debug("Found chapter '\(chapter.title, privacy: .public)' at \(self.formatTime(chapter.startTime), privacy: .public)\(hasUrl, privacy: .public)\(hasImage, privacy: .public)")
+                #endif
             }
         }
 
@@ -189,7 +190,7 @@ class ID3ChapterService {
             chapters.sort { $0.startTime < $1.startTime }
         }
 
-        print("📖 ID3: Extracted \(chapters.count) chapters total")
+        logger.debug("Extracted \(chapters.count) chapters total")
         return chapters
     }
 
@@ -203,17 +204,21 @@ class ID3ChapterService {
         var url: String? = nil
         var image: PlatformImage? = nil
 
-        print("   📖 Parsing chapter '\(chapterFrame.elementId)' with \(chapterFrame.subFrames.count) subframes")
+        #if DEBUG
+        logger.debug("Parsing chapter '\(chapterFrame.elementId, privacy: .public)' with \(chapterFrame.subFrames.count) subframes")
+        #endif
 
         // Extract nested frames (title, URL, artwork)
         for subFrame in chapterFrame.subFrames {
-            // Log the frame type for debugging
-            let frameType = String(describing: type(of: subFrame))
-            print("      └─ SubFrame type: \(frameType)")
+            #if DEBUG
+            logger.debug("SubFrame type: \(String(describing: type(of: subFrame)), privacy: .public)")
+            #endif
 
             // Check for title frame
             if let stringFrame = subFrame as? OutcastID3.Frame.StringFrame {
-                print("         StringFrame: type=\(stringFrame.type), str='\(stringFrame.str)'")
+                #if DEBUG
+                logger.debug("StringFrame: type=\(String(describing: stringFrame.type), privacy: .public), str='\(stringFrame.str, privacy: .public)'")
+                #endif
                 // TIT2 is the title frame
                 if stringFrame.type == .title {
                     title = stringFrame.str
@@ -222,26 +227,34 @@ class ID3ChapterService {
 
             // Check for URL frame (standard URL - WCOM, WCOP, WOAF, WOAR, WOAS, WORS, WPAY, WPUB)
             if let urlFrame = subFrame as? OutcastID3.Frame.UrlFrame {
-                print("         UrlFrame: urlString='\(urlFrame.urlString)'")
+                #if DEBUG
+                logger.debug("UrlFrame: urlString='\(urlFrame.urlString, privacy: .public)'")
+                #endif
                 url = urlFrame.urlString
             }
 
             // Check for user-defined URL frame (WXXX) - commonly used for chapter links
             if let userUrlFrame = subFrame as? OutcastID3.Frame.UserUrlFrame {
-                print("         UserUrlFrame: urlString='\(userUrlFrame.urlString)', description='\(userUrlFrame.urlDescription)'")
+                #if DEBUG
+                logger.debug("UserUrlFrame: urlString='\(userUrlFrame.urlString, privacy: .public)', description='\(userUrlFrame.urlDescription, privacy: .public)'")
+                #endif
                 url = userUrlFrame.urlString
             }
 
             // Check for picture frame (chapter artwork)
             if let pictureFrame = subFrame as? OutcastID3.Frame.PictureFrame {
-                print("         PictureFrame: type=\(pictureFrame.pictureType), size=\(pictureFrame.picture.image.size)")
+                #if DEBUG
+                logger.debug("PictureFrame: type=\(String(describing: pictureFrame.pictureType), privacy: .public), size=\(String(describing: pictureFrame.picture.image.size), privacy: .public)")
+                #endif
                 image = pictureFrame.picture.image
             }
 
+            #if DEBUG
             // Check for raw/unknown frames
             if let rawFrame = subFrame as? OutcastID3.Frame.RawFrame {
-                print("         RawFrame: identifier='\(rawFrame.frameIdentifier ?? "unknown")', dataSize=\(rawFrame.data.count) bytes")
+                logger.debug("RawFrame: identifier='\(rawFrame.frameIdentifier ?? "unknown", privacy: .public)', dataSize=\(rawFrame.data.count) bytes")
             }
+            #endif
         }
 
         return ID3Chapter(

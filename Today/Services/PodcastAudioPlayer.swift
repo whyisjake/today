@@ -7,6 +7,7 @@
 
 import AVFoundation
 import Combine
+import os
 import MediaPlayer
 import SwiftUI
 import SwiftData
@@ -51,6 +52,8 @@ struct PodcastChapter: Identifiable, Equatable {
         self.image = image
     }
 }
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "PodcastAudioPlayer")
 
 @MainActor
 class PodcastAudioPlayer: NSObject, ObservableObject {
@@ -167,7 +170,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
-            print("Failed to configure audio session: \(error)")
+            logger.error("Failed to configure audio session: \(error.localizedDescription, privacy: .public)")
         }
         #endif
         // macOS doesn't require explicit audio session configuration
@@ -183,7 +186,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
             try session.setActive(false, options: .notifyOthersOnDeactivation)
             try session.setCategory(.ambient, mode: .default)
         } catch {
-            print("Failed to release audio session: \(error)")
+            logger.error("Failed to release audio session: \(error.localizedDescription, privacy: .public)")
         }
         #endif
     }
@@ -193,7 +196,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
     func play(article: Article) {
         guard let audioUrlString = article.audioUrl,
               let audioUrl = SafeURL.webOpenable(audioUrlString) else {
-            print("No audio URL found for article")
+            logger.notice("No audio URL found for article")
             return
         }
 
@@ -472,7 +475,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
                         }
                     } catch {
                         // Failed to load thumbnail, fallback artwork is already in use
-                        print("⚠️ Failed to load podcast artwork: \(error.localizedDescription)")
+                        logger.notice("Failed to load podcast artwork: \(error.localizedDescription, privacy: .public)")
                     }
                 }
             }
@@ -581,7 +584,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         positions[audioUrl] = currentTime
         UserDefaults.standard.set(positions, forKey: playbackPositionsKey)
         lastSavedTime = currentTime
-        print("💾 Saved playback position: \(AudioFormatters.formatDuration(currentTime)) for \(currentArticle?.title ?? "podcast")")
+        logger.debug("Saved playback position: \(AudioFormatters.formatDuration(self.currentTime), privacy: .public) for \(self.currentArticle?.title ?? "podcast", privacy: .public)")
     }
 
     /// Load the saved playback position for a given audio URL
@@ -608,7 +611,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         var positions = UserDefaults.standard.dictionary(forKey: playbackPositionsKey) as? [String: Double] ?? [:]
         positions.removeValue(forKey: audioUrl)
         UserDefaults.standard.set(positions, forKey: playbackPositionsKey)
-        print("🗑️ Cleared playback position for \(audioUrl)")
+        logger.debug("Cleared playback position for \(audioUrl, privacy: .public)")
     }
 
     /// Restore playback position if available
@@ -619,7 +622,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
 
         // Set flag to prevent saving during restoration
         isRestoringPosition = true
-        print("⏮️ Will restore to position: \(AudioFormatters.formatDuration(savedPosition))")
+        logger.debug("Will restore to position: \(AudioFormatters.formatDuration(savedPosition), privacy: .public)")
 
         // Wait for duration to be available, then seek
         Task {
@@ -655,9 +658,9 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
                     let progress = savedPosition / duration
                     seek(to: progress)
                     lastSavedTime = savedPosition // Update to prevent immediate re-save
-                    print("⏮️ Restored playback position: \(AudioFormatters.formatDuration(savedPosition))")
+                    logger.info("Restored playback position: \(AudioFormatters.formatDuration(savedPosition), privacy: .public)")
                 } else if duration <= 0 {
-                    print("⚠️ Could not restore position: duration not loaded after \(attempts) attempts")
+                    logger.notice("Could not restore position: duration not loaded after \(attempts) attempts")
                 }
                 // Clear flag after restoration attempt
                 isRestoringPosition = false
@@ -689,12 +692,12 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         if let audioUrlString = currentArticle?.audioUrl,
            let audioUrl = SafeURL.webOpenable(audioUrlString),
            audioUrl.pathExtension.lowercased() == "mp3" {
-            print("📖 MP3 detected - trying ID3 extraction first for chapter URLs")
+            logger.debug("MP3 detected - trying ID3 extraction first for chapter URLs")
             let foundID3Chapters = await extractID3Chapters(from: asset)
             if foundID3Chapters {
                 return // ID3 succeeded with chapters
             }
-            print("📖 ID3 extraction returned no chapters, falling back to AVFoundation")
+            logger.debug("ID3 extraction returned no chapters, falling back to AVFoundation")
         }
 
         // Use AVFoundation for M4A/AAC or as fallback for MP3
@@ -713,7 +716,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
             )
 
             guard !chapterGroups.isEmpty else {
-                print("📖 No chapters found via AVFoundation")
+                logger.debug("No chapters found via AVFoundation")
                 return
             }
 
@@ -754,13 +757,15 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
 
             await MainActor.run {
                 self.chapters = extractedChapters.sorted { $0.startTime < $1.startTime }
-                print("📖 Extracted \(self.chapters.count) chapters from AVFoundation")
+                logger.debug("Extracted \(self.chapters.count) chapters from AVFoundation")
+                #if DEBUG
                 for chapter in self.chapters {
-                    print("   - \(chapter.formattedStartTime): \(chapter.title)")
+                    logger.debug("  \(chapter.formattedStartTime, privacy: .public): \(chapter.title, privacy: .public)")
                 }
+                #endif
             }
         } catch {
-            print("📖 Failed to extract chapters via AVFoundation: \(error)")
+            logger.error("Failed to extract chapters via AVFoundation: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -771,18 +776,18 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         // Get the audio URL from the current article
         guard let audioUrlString = currentArticle?.audioUrl,
               let audioUrl = SafeURL.webOpenable(audioUrlString) else {
-            print("📖 No audio URL available for ID3 chapter extraction")
+            logger.debug("No audio URL available for ID3 chapter extraction")
             return false
         }
 
         // Only process MP3 files for ID3 chapters
         let pathExtension = audioUrl.pathExtension.lowercased()
         guard pathExtension == "mp3" else {
-            print("📖 Skipping ID3 extraction for non-MP3 file: \(pathExtension)")
+            logger.debug("Skipping ID3 extraction for non-MP3 file: \(pathExtension, privacy: .public)")
             return false
         }
 
-        print("📖 Extracting ID3 chapters from: \(audioUrl.lastPathComponent)")
+        logger.debug("Extracting ID3 chapters from: \(audioUrl.lastPathComponent, privacy: .public)")
 
         do {
             let id3Chapters = try await ID3ChapterService.shared.extractChapters(from: audioUrl)
@@ -800,20 +805,22 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
                         )
                     }.sorted { $0.startTime < $1.startTime }
 
-                    print("📖 Extracted \(self.chapters.count) chapters from ID3 tags")
+                    logger.debug("Extracted \(self.chapters.count) chapters from ID3 tags")
+                    #if DEBUG
                     for chapter in self.chapters {
-                        let hasArt = chapter.image != nil ? "🖼️" : ""
-                        let hasUrl = chapter.url != nil ? "🔗" : ""
-                        print("   - \(chapter.formattedStartTime): \(chapter.title) \(hasArt)\(hasUrl)")
+                        let hasArt = chapter.image != nil ? " image" : ""
+                        let hasUrl = chapter.url != nil ? " url" : ""
+                        logger.debug("  \(chapter.formattedStartTime, privacy: .public): \(chapter.title, privacy: .public)\(hasArt, privacy: .public)\(hasUrl, privacy: .public)")
                     }
+                    #endif
                 }
                 return true
             } else {
-                print("📖 No ID3 chapters found in MP3 file")
+                logger.debug("No ID3 chapters found in MP3 file")
                 return false
             }
         } catch {
-            print("📖 Failed to extract ID3 chapters: \(error)")
+            logger.error("Failed to extract ID3 chapters: \(error.localizedDescription, privacy: .public)")
             return false
         }
     }
@@ -839,7 +846,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         guard prefetchingURLs.insert(audioUrlString).inserted else {
             return // Already being prefetched
         }
-        print("📖 Prefetching chapters for: \(audioUrl.lastPathComponent)")
+        logger.debug("Prefetching chapters for: \(audioUrl.lastPathComponent, privacy: .public)")
 
         Task {
             do {
@@ -860,7 +867,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
                     await MainActor.run {
                         self.prefetchedChapters[audioUrlString] = podcastChapters
                         self.prefetchingURLs.remove(audioUrlString)
-                        print("📖 Prefetched \(podcastChapters.count) chapters for \(audioUrl.lastPathComponent)")
+                        logger.debug("Prefetched \(podcastChapters.count) chapters for \(audioUrl.lastPathComponent, privacy: .public)")
                     }
                 } else {
                     _ = await MainActor.run {
@@ -871,7 +878,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
                 _ = await MainActor.run {
                     self.prefetchingURLs.remove(audioUrlString)
                 }
-                print("📖 Prefetch failed: \(error.localizedDescription)")
+                logger.notice("Chapter prefetch failed: \(error.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -887,7 +894,7 @@ class PodcastAudioPlayer: NSObject, ObservableObject {
         // Check for prefetched chapters first
         if let audioUrlString = currentArticle?.audioUrl,
            let cached = prefetchedChapters[audioUrlString] {
-            print("📖 Using prefetched chapters (\(cached.count) chapters)")
+            logger.debug("Using prefetched chapters (\(cached.count) chapters)")
             self.chapters = cached
             // Clear from cache after use to free memory
             prefetchedChapters.removeValue(forKey: audioUrlString)

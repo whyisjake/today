@@ -8,12 +8,15 @@
 import SwiftUI
 import SwiftData
 import WebKit
+import os
 
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "ArticleDetail")
 
 /// Hardening applied to every WebView that renders untrusted feed / Reddit HTML.
 ///
@@ -1121,7 +1124,7 @@ struct WebViewWithHeight: UIViewRepresentable {
                         self.parent.height = height
                     }
                 } else if let error = error {
-                    print("Error calculating height: \(error)")
+                    logger.error("Error calculating height: \(error.localizedDescription, privacy: .public)")
                 }
             }
         }
@@ -1224,7 +1227,7 @@ struct WebViewWithHeight: NSViewRepresentable {
                         self.parent.disableWebViewScrolling(webView)
                     }
                 } else if let error = error {
-                    print("Error calculating height: \(error)")
+                    logger.error("Error calculating height: \(error.localizedDescription, privacy: .public)")
                 }
             }
         }

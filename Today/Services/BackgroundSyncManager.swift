@@ -11,6 +11,11 @@ import BackgroundTasks
 #endif
 import SwiftData
 import Combine
+import os
+
+/// `nonisolated` so the `@Sendable` expiration handler and nonisolated scheduling code can
+/// log without hopping to the main actor (the module default).
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "BackgroundSync")
 
 class BackgroundSyncManager: ObservableObject {
     static let shared = BackgroundSyncManager()
@@ -99,9 +104,9 @@ class BackgroundSyncManager: ObservableObject {
 
         do {
             try BGTaskScheduler.shared.submit(request)
-            print("⏰ Background sync scheduled for \(scheduledDate.formatted(date: .omitted, time: .standard))")
+            logger.info("Background sync scheduled for \(scheduledDate.formatted(date: .omitted, time: .standard), privacy: .public)")
         } catch {
-            print("⚠️ Failed to schedule background sync: \(error.localizedDescription)")
+            logger.error("Failed to schedule background sync: \(error.localizedDescription, privacy: .public)")
             // Background sync not available (needs Info.plist configuration)
             // This is optional, so we silently ignore the error
         }
@@ -110,7 +115,7 @@ class BackgroundSyncManager: ObservableObject {
     /// Handle background sync task
     @MainActor
     private func handleBackgroundSync(task: BGAppRefreshTask) async {
-        print("🔔 Background sync task triggered by iOS")
+        logger.info("Background sync task triggered by iOS")
 
         // Schedule the next one up front, so a crash or kill mid-pass cannot end the chain.
         scheduleBackgroundSync()
@@ -120,7 +125,7 @@ class BackgroundSyncManager: ObservableObject {
         // Explicitly @Sendable: iOS calls this off the main thread, and a closure inferred
         // as main-actor isolated (the module default) would trap on the isolation check.
         task.expirationHandler = { @Sendable in
-            print("⏱️ Background sync task expired (iOS terminated it)")
+            logger.error("Background sync task expired (iOS terminated it)")
             syncTask.cancel()
         }
 
@@ -135,7 +140,11 @@ class BackgroundSyncManager: ObservableObject {
 
         let success = Self.reportsSuccess(result)
         task.setTaskCompleted(success: success)
-        print(success ? "✅ Background sync task completed" : "⚠️ Background sync task did not finish: \(result)")
+        if success {
+            logger.info("Background sync task completed")
+        } else {
+            logger.error("Background sync task did not finish: \(String(describing: result), privacy: .public)")
+        }
     }
     #endif
 
@@ -160,7 +169,7 @@ class BackgroundSyncManager: ObservableObject {
         syncTimer = Timer.scheduledTimer(withTimeInterval: syncInterval, repeats: true) { [weak self] _ in
             self?.triggerManualSync(policy: .automatic)
         }
-        print("⏰ macOS background sync timer started (interval: \(Int(syncInterval / 60)) minutes)")
+        logger.info("macOS background sync timer started (interval: \(Int(self.syncInterval / 60)) minutes)")
     }
 
     /// Stop the background sync timer
@@ -187,7 +196,7 @@ class BackgroundSyncManager: ObservableObject {
         // sync, manual ones included, until the app was killed. A background launch hit this
         // because the container used to be assigned only in `.onAppear`.
         guard let container = modelContainer else {
-            print("⚠️ Sync skipped: no model container yet")
+            logger.error("Sync skipped: no model container yet")
             // Nothing will run, so nothing would ever release a `syncAndWait()` caller.
             if !isSyncInProgress { releaseWaiters() }
             return .skippedNoContainer

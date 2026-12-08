@@ -7,6 +7,11 @@
 
 import Foundation
 import SwiftData
+import os
+
+/// `nonisolated`: the Reddit repoint runs on the background sync's own context, and a
+/// main-actor logger would pull it onto the main actor.
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "DatabaseMigration")
 
 class DatabaseMigration {
     /// `nonisolated` so the detached backfill task reads it without a hop to the main actor.
@@ -186,7 +191,7 @@ class DatabaseMigration {
             let rssURL = FeedURLNormalizer.convertRedditURLToRSS(feed.url)
             guard rssURL != feed.url else { continue }
             guard !existingURLs.contains(rssURL) else {
-                print("Reddit RSS migration: \(rssURL) already subscribed; leaving \(feed.url) alone")
+                logger.info("Reddit RSS migration: \(rssURL, privacy: .public) already subscribed; leaving \(feed.url, privacy: .public) alone")
                 continue
             }
 
@@ -218,7 +223,7 @@ class DatabaseMigration {
         guard !defaults.bool(forKey: redditRSSMigrationKey) else { return }
 
         guard let feeds = try? context.fetch(FetchDescriptor<Feed>()) else {
-            print("Reddit RSS migration: could not fetch feeds; will retry")
+            logger.error("Reddit RSS migration: could not fetch feeds; will retry")
             return
         }
 
@@ -232,9 +237,9 @@ class DatabaseMigration {
         do {
             try context.save()
             defaults.set(true, forKey: redditRSSMigrationKey)
-            print("Reddit RSS migration: repointed \(rewritten) feed(s) from .json to .rss")
+            logger.info("Reddit RSS migration: repointed \(rewritten) feed(s) from .json to .rss")
         } catch {
-            print("Reddit RSS migration failed, will retry: \(error.localizedDescription)")
+            logger.error("Reddit RSS migration failed, will retry: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -242,21 +247,21 @@ class DatabaseMigration {
     private func texturizExistingArticles(modelContext: ModelContext) async {
         // Check if migration already ran
         guard !userDefaults.bool(forKey: Self.texturizerMigrationKey) else {
-            print("Texturizer migration already completed, skipping")
+            logger.debug("Texturizer migration already completed, skipping")
             return
         }
 
-        print("Starting texturizer migration for existing articles...")
+        logger.info("Starting texturizer migration for existing articles")
 
         await MainActor.run {
             let fetchDescriptor = FetchDescriptor<Article>()
 
             guard let articles = try? modelContext.fetch(fetchDescriptor) else {
-                print("Failed to fetch articles for migration")
+                logger.error("Failed to fetch articles for migration")
                 return
             }
 
-            print("Migrating \(articles.count) articles...")
+            logger.info("Migrating \(articles.count) articles")
 
             var migratedCount = 0
             for article in articles {
@@ -283,7 +288,7 @@ class DatabaseMigration {
                 // Save in batches to avoid memory issues
                 if migratedCount % 100 == 0 {
                     try? modelContext.save()
-                    print("Migrated \(migratedCount) articles...")
+                    logger.debug("Migrated \(migratedCount) articles")
                 }
             }
 
@@ -293,7 +298,7 @@ class DatabaseMigration {
             // Mark migration as complete
             userDefaults.set(true, forKey: Self.texturizerMigrationKey)
 
-            print("Texturizer migration completed: \(migratedCount) articles updated")
+            logger.info("Texturizer migration completed: \(migratedCount) articles updated")
         }
     }
 
@@ -301,21 +306,21 @@ class DatabaseMigration {
     private func titleCaseFeedCategories(modelContext: ModelContext) async {
         // Check if migration already ran
         guard !userDefaults.bool(forKey: Self.categoryMigrationKey) else {
-            print("Category migration already completed, skipping")
+            logger.debug("Category migration already completed, skipping")
             return
         }
 
-        print("Starting category migration for existing feeds...")
+        logger.info("Starting category migration for existing feeds")
 
         await MainActor.run {
             let fetchDescriptor = FetchDescriptor<Feed>()
 
             guard let feeds = try? modelContext.fetch(fetchDescriptor) else {
-                print("Failed to fetch feeds for migration")
+                logger.error("Failed to fetch feeds for migration")
                 return
             }
 
-            print("Migrating \(feeds.count) feeds...")
+            logger.info("Migrating \(feeds.count) feeds")
 
             // Map of lowercase to title case for predefined categories
             let categoryMap: [String: String] = [
@@ -343,7 +348,7 @@ class DatabaseMigration {
             // Mark migration as complete
             userDefaults.set(true, forKey: Self.categoryMigrationKey)
 
-            print("Category migration completed: \(migratedCount) feeds updated")
+            logger.info("Category migration completed: \(migratedCount) feeds updated")
         }
     }
 
@@ -351,17 +356,17 @@ class DatabaseMigration {
     /// Keeps the oldest feed (most articles/history) and deletes newer duplicates.
     private func deduplicateFeeds(modelContext: ModelContext) async {
         guard !userDefaults.bool(forKey: Self.deduplicateFeedsMigrationKey) else {
-            print("Deduplicate feeds migration already completed, skipping")
+            logger.debug("Deduplicate feeds migration already completed, skipping")
             return
         }
 
-        print("Starting feed deduplication migration...")
+        logger.info("Starting feed deduplication migration")
 
         await MainActor.run {
             let fetchDescriptor = FetchDescriptor<Feed>()
 
             guard let feeds = try? modelContext.fetch(fetchDescriptor) else {
-                print("Failed to fetch feeds for deduplication")
+                logger.error("Failed to fetch feeds for deduplication")
                 return
             }
 
@@ -379,7 +384,7 @@ class DatabaseMigration {
                 let toDelete = sorted.dropFirst()
 
                 for duplicate in toDelete {
-                    print("Removing duplicate feed: \(duplicate.title) (\(url))")
+                    logger.info("Removing duplicate feed: \(duplicate.title, privacy: .public) (\(url, privacy: .public))")
                     modelContext.delete(duplicate)
                     deletedCount += 1
                 }
@@ -392,7 +397,7 @@ class DatabaseMigration {
 
             userDefaults.set(true, forKey: Self.deduplicateFeedsMigrationKey)
 
-            print("Feed deduplication completed: removed \(deletedCount) duplicate feeds")
+            logger.info("Feed deduplication completed: removed \(deletedCount) duplicate feeds")
         }
     }
 }
