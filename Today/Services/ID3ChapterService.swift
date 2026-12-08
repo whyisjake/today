@@ -86,7 +86,7 @@ class ID3ChapterService {
         // Validate size to prevent excessive tag requests
         // The size value is from syncsafe integer parsing and cannot be negative
         guard size <= Self.maxTagSize else {
-            logger.notice("Excessive ID3 tag size from header: \(size) bytes (max: \(Self.maxTagSize))")
+            logger.notice("Excessive ID3 tag size from header: \(size) bytes (max: \(ID3ChapterService.maxTagSize))")
             return []
         }
 
@@ -119,7 +119,7 @@ class ID3ChapterService {
                     logger.debug("File size: \(contentLength) bytes (\(fileSizeMB) MB)")
                     
                     guard contentLength <= Self.maxFullDownloadSize else {
-                        logger.notice("File too large (\(fileSizeMB) MB) to download without range support. Maximum: \(Self.maxFullDownloadSizeMB) MB")
+                        logger.notice("File too large (\(fileSizeMB) MB) to download without range support. Maximum: \(ID3ChapterService.maxFullDownloadSizeMB) MB")
                         return []
                     }
                 } else {
