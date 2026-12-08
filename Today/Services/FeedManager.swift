@@ -8,6 +8,9 @@
 import Foundation
 import SwiftData
 import Combine
+import os
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "FeedManager")
 
 /// RSS Cloud element parsed from a feed's `<cloud>` tag
 struct ParsedCloudElement: Sendable {
@@ -399,7 +402,7 @@ class FeedManager: ObservableObject {
             }
             // Update URL if there was a permanent redirect
             if let newURL = finalURL {
-                print("📋 Updating feed URL from \(feed.url) to \(newURL.absoluteString) (301 redirect)")
+                logger.info("Updating feed URL from \(feed.url, privacy: .public) to \(newURL.absoluteString, privacy: .public) (301 redirect)")
                 feed.url = newURL.absoluteString
             }
         case .notModified(let lastModified, let etag, let finalURL):
@@ -409,10 +412,10 @@ class FeedManager: ObservableObject {
             feed.httpEtag = etag
             // Update URL if there was a permanent redirect
             if let newURL = finalURL {
-                print("📋 Updating feed URL from \(feed.url) to \(newURL.absoluteString) (301 redirect before 304)")
+                logger.info("Updating feed URL from \(feed.url, privacy: .public) to \(newURL.absoluteString, privacy: .public) (301 redirect before 304)")
                 feed.url = newURL.absoluteString
             }
-            print("📋 Feed \(feed.title) not modified (304)")
+            logger.debug("Feed \(feed.title, privacy: .public) not modified (304)")
         }
     }
 
@@ -469,7 +472,7 @@ class FeedManager: ObservableObject {
             }
             // Update URL if there was a permanent redirect
             if let newURL = finalURL {
-                print("📋 Updating feed URL from \(updatedFeed.url) to \(newURL.absoluteString) (301 redirect)")
+                logger.info("Updating feed URL from \(updatedFeed.url, privacy: .public) to \(newURL.absoluteString, privacy: .public) (301 redirect)")
                 updatedFeed.url = newURL.absoluteString
             }
         case .notModified(let lastModified, let etag, let finalURL):
@@ -479,10 +482,10 @@ class FeedManager: ObservableObject {
             updatedFeed.httpEtag = etag
             // Update URL if there was a permanent redirect
             if let newURL = finalURL {
-                print("📋 Updating feed URL from \(updatedFeed.url) to \(newURL.absoluteString) (301 redirect before 304)")
+                logger.info("Updating feed URL from \(updatedFeed.url, privacy: .public) to \(newURL.absoluteString, privacy: .public) (301 redirect before 304)")
                 updatedFeed.url = newURL.absoluteString
             }
-            print("📋 Feed \(updatedFeed.title) not modified (304)")
+            logger.debug("Feed \(updatedFeed.title, privacy: .public) not modified (304)")
         }
     }
 
@@ -560,7 +563,7 @@ class FeedManager: ObservableObject {
     func syncAllFeeds() async {
         // Check if a sync is already in progress globally
         guard !Self.globalSyncInProgress else {
-            print("⚠️ Sync already in progress, skipping concurrent sync request")
+            logger.notice("Sync already in progress, skipping concurrent sync request")
             return
         }
 
@@ -570,14 +573,14 @@ class FeedManager: ObservableObject {
         syncProgress = nil
 
         let syncStartTime = Date()
-        print("📡 Starting feed sync at \(syncStartTime.formatted(date: .omitted, time: .standard))")
+        logger.info("Starting feed sync at \(syncStartTime.formatted(date: .omitted, time: .standard), privacy: .public)")
 
         defer {
             Self.globalSyncInProgress = false
             isSyncing = false
             syncProgress = nil
             let duration = Date().timeIntervalSince(syncStartTime)
-            print("✅ Feed sync completed in \(String(format: "%.1f", duration))s")
+            logger.info("Feed sync completed in \(duration, format: .fixed(precision: 1))s")
         }
 
         do {
@@ -586,10 +589,10 @@ class FeedManager: ObservableObject {
             )
             let feeds = try modelContext.fetch(descriptor)
             let totalFeeds = feeds.count
-            print("📋 Syncing \(totalFeeds) active feeds")
+            logger.info("Syncing \(totalFeeds) active feeds")
 
             guard totalFeeds > 0 else {
-                print("ℹ️ No active feeds to sync")
+                logger.info("No active feeds to sync")
                 return
             }
 
@@ -605,12 +608,12 @@ class FeedManager: ObservableObject {
                 Array(feeds[$0..<min($0 + batchSize, totalFeeds)])
             }
 
-            print("📦 Processing \(batches.count) batches of up to \(batchSize) feeds")
+            logger.debug("Processing \(batches.count) batches of up to \(batchSize) feeds")
 
             // Process each batch
             for (batchIndex, batch) in batches.enumerated() {
                 let batchStart = batchIndex * batchSize
-                print("📦 Processing batch \(batchIndex + 1)/\(batches.count) (\(batch.count) feeds)")
+                logger.debug("Processing batch \(batchIndex + 1)/\(batches.count) (\(batch.count) feeds)")
 
                 // Use TaskGroup for concurrent fetching within batch
                 await withTaskGroup(of: (String, Result<Void, Error>).self) { group in
@@ -647,7 +650,7 @@ class FeedManager: ObservableObject {
                             successCount += 1
                         case .failure(let error):
                             failureCount += 1
-                            print("❌ Error syncing feed \(feedTitle): \(error.localizedDescription)")
+                            logger.error("Error syncing feed \(feedTitle, privacy: .public): \(error.localizedDescription, privacy: .public)")
                         }
 
                         // Start next task if available
@@ -675,22 +678,22 @@ class FeedManager: ObservableObject {
 
                 // Save changes after each batch to persist data while reducing save frequency
                 saveChanges()
-                print("✅ Batch \(batchIndex + 1) complete")
+                logger.debug("Batch \(batchIndex + 1) complete")
             }
 
-            print("📊 Sync results: \(successCount) succeeded, \(failureCount) failed")
+            logger.info("Sync results: \(successCount) succeeded, \(failureCount) failed")
 
             // Only update lastSyncDate if at least one feed synced successfully
             if successCount > 0 {
                 lastSyncDate = syncStartTime
                 UserDefaults.standard.set(syncStartTime, forKey: Self.lastGlobalSyncKey)
-                print("✅ Updated last sync date (synced \(successCount)/\(totalFeeds) feeds)")
+                logger.info("Updated last sync date (synced \(successCount)/\(totalFeeds) feeds)")
             } else {
-                print("⚠️ Not updating last sync date - all feeds failed to sync")
+                logger.error("Not updating last sync date - all feeds failed to sync")
             }
         } catch {
             syncError = error.localizedDescription
-            print("❌ Sync error: \(error.localizedDescription)")
+            logger.error("Sync error: \(error.localizedDescription, privacy: .public)")
         }
     }
 

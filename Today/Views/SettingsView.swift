@@ -7,6 +7,9 @@
 
 import SwiftUI
 import AVFoundation
+import os
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "SettingsView")
 
 enum AppearanceMode: String, CaseIterable {
     case system = "System"
@@ -300,7 +303,7 @@ struct SettingsView: View {
 
                 Button("Show Review Status") {
                     Task { @MainActor in
-                        print(ReviewRequestManager.shared.getReviewStatus())
+                        logger.debug("\(ReviewRequestManager.shared.getReviewStatus(), privacy: .public)")
                     }
                 }
             }

@@ -7,11 +7,14 @@
 
 import Foundation
 import StoreKit
+import os
 import SwiftUI
 
 #if os(iOS)
 import UIKit
 #endif
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "ReviewRequest")
 
 @MainActor
 class ReviewRequestManager {
@@ -110,11 +113,11 @@ class ReviewRequestManager {
         #if os(iOS)
         if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
             AppStore.requestReview(in: windowScene)
-            print("🧪 DEBUG: Force requested app review")
+            logger.debug("Force requested app review")
         }
         #elseif os(macOS)
         SKStoreReviewController.requestReview()
-        print("🧪 DEBUG: Force requested app review")
+        logger.debug("Force requested app review")
         #endif
     }
 
@@ -123,7 +126,7 @@ class ReviewRequestManager {
         UserDefaults.standard.removeObject(forKey: articlesReadCountKey)
         UserDefaults.standard.removeObject(forKey: lastReviewRequestVersionKey)
         UserDefaults.standard.removeObject(forKey: firstLaunchDateKey)
-        print("🧪 DEBUG: Reset all review tracking data")
+        logger.debug("Reset all review tracking data")
     }
 
     /// Get current review status for debugging

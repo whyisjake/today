@@ -1,4 +1,9 @@
 import Foundation
+import os
+
+/// `nonisolated`: the parser runs inside `OPMLSubscriptionManager.fetchAndParse`, off the
+/// main actor, and a main-actor logger would hop it back on.
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "OPMLParser")
 
 // MARK: - OPML Parser
 
@@ -21,13 +26,12 @@ nonisolated class OPMLParser {
     /// Parse OPML content from a string and return the list of feeds.
     func parse(_ opmlContent: String) throws -> [ParsedFeed] {
         SyncIsolation.assertOffMainDuringSync(.opmlParser)
-        print("🔍 OPML Parser: Starting XML parsing...")
-        print("🔍 OPML Parser: Input length: \(opmlContent.count) characters")
+        logger.debug("Starting XML parsing, input length: \(opmlContent.count) characters")
 
         let cleanedContent = cleanOPMLContent(opmlContent)
 
         guard let data = cleanedContent.data(using: .utf8) else {
-            print("❌ OPML Parser: Failed to convert to UTF-8 data")
+            logger.error("Failed to convert OPML to UTF-8 data")
             throw NSError(domain: "OPML", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid OPML text encoding"])
         }
 
@@ -53,12 +57,12 @@ nonisolated class OPMLParser {
         // Reset state from any previous parse call
         opmlTitle = nil
 
-        print("🔍 OPML Parser: UTF-8 conversion successful, data size: \(data.count) bytes")
+        logger.debug("UTF-8 conversion successful, data size: \(data.count) bytes")
 
         // Detect HTML content before attempting XML parse
         let lowered = originalContent.prefix(1000).lowercased()
         if lowered.contains("<!doctype html") || lowered.contains("<html") || lowered.contains("<div") {
-            print("❌ OPML Parser: Content appears to be HTML, not OPML")
+            logger.error("Content appears to be HTML, not OPML")
             throw NSError(domain: "OPML", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "The URL returned an HTML page, not an OPML file. Check that the URL points directly to an OPML/XML file."
             ])
@@ -68,31 +72,28 @@ nonisolated class OPMLParser {
         let delegate = OPMLParserDelegate()
         parser.delegate = delegate
 
-        print("🔍 OPML Parser: Starting XMLParser.parse()...")
         let parseResult = parser.parse()
-        print("🔍 OPML Parser: XMLParser.parse() completed with result: \(parseResult)")
+        logger.debug("XMLParser.parse() completed with result: \(parseResult)")
 
         // Store the title if found
         opmlTitle = delegate.opmlTitle
 
         if parseResult {
             if let error = delegate.parseError {
-                print("❌ OPML Parser: Parse error occurred: \(error.localizedDescription)")
+                logger.error("Parse error occurred: \(error.localizedDescription, privacy: .public)")
                 throw NSError(domain: "OPML", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "XML parsing error: \(error.localizedDescription)"
                 ])
             }
 
-            print("🔍 OPML Parser: Found \(delegate.feeds.count) feeds")
-
             if delegate.feeds.isEmpty {
-                print("❌ OPML Parser: No feeds found in OPML")
+                logger.error("No feeds found in OPML")
                 throw NSError(domain: "OPML", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "No valid feeds found in OPML file. Make sure feeds have both a URL and title."
                 ])
             }
 
-            print("✅ OPML Parser: Successfully parsed \(delegate.feeds.count) feeds")
+            logger.debug("Parsed \(delegate.feeds.count) feeds")
             return delegate.feeds.map { ParsedFeed(url: $0.url, title: $0.title, category: $0.category) }
         } else {
             throw buildParseError(parser: parser, delegate: delegate, content: originalContent)
@@ -107,7 +108,7 @@ nonisolated class OPMLParser {
         // Remove BOM if present
         if cleanedContent.hasPrefix("\u{FEFF}") {
             cleanedContent = String(cleanedContent.dropFirst())
-            print("🔍 OPML Parser: Removed BOM")
+            logger.debug("Removed BOM")
         }
 
         // Detect if OPML was pasted twice (duplicate content)
@@ -115,11 +116,11 @@ nonisolated class OPMLParser {
         let closingOpmlCount = cleanedContent.components(separatedBy: "</opml>").count - 1
 
         if xmlDeclarationCount > 1 || closingOpmlCount > 1 {
-            print("⚠️ OPML Parser: Detected duplicate content (multiple XML declarations or closing tags)")
+            logger.notice("Detected duplicate content (multiple XML declarations or closing tags)")
             if let firstOpmlEnd = cleanedContent.range(of: "</opml>") {
                 let endIndex = cleanedContent.index(firstOpmlEnd.upperBound, offsetBy: 0)
                 cleanedContent = String(cleanedContent[..<endIndex])
-                print("✅ OPML Parser: Extracted first OPML section (\(cleanedContent.count) characters)")
+                logger.debug("Extracted first OPML section (\(cleanedContent.count) characters)")
             }
         }
 
@@ -136,16 +137,15 @@ nonisolated class OPMLParser {
             let fixCount = regex.numberOfMatches(in: cleanedContent, options: [], range: range)
             if fixCount > 0 {
                 cleanedContent = fixed
-                print("🔍 OPML Parser: Fixed \(fixCount) attribute spacing issues (= \" -> =\")")
+                logger.debug("Fixed \(fixCount) attribute spacing issues (= \" -> =\")")
             }
         } catch {
-            print("⚠️ OPML Parser: Regex failed, using simple string replacement")
+            logger.notice("Attribute-spacing regex failed, using simple string replacement")
             cleanedContent = cleanedContent.replacingOccurrences(of: "= \"", with: "=\"")
         }
 
         // Fix unescaped special characters in attribute values
         cleanedContent = fixUnescapedAttributeValues(cleanedContent)
-        print("🔍 OPML Parser: Fixed unescaped special characters in attributes")
 
         // Remove any invalid control characters (except tab, newline, carriage return)
         cleanedContent = cleanedContent.filter { char in
@@ -302,19 +302,17 @@ nonisolated class OPMLParser {
         let column = parser.columnNumber
 
         if let error = delegate.parseError {
-            print("❌ OPML Parser: Parse failed at line \(line), column \(column)")
-            print("❌ OPML Parser: Error: \(error.localizedDescription)")
-            print("❌ OPML Parser: Error code: \((error as NSError).code)")
+            logger.error("Parse failed at line \(line), column \(column): \(error.localizedDescription, privacy: .public) (code \((error as NSError).code))")
 
             let lines = content.components(separatedBy: .newlines)
             if line > 0 && line <= lines.count {
                 let problemLine = lines[line - 1]
-                print("❌ OPML Parser: Problematic line: \(problemLine)")
+                logger.debug("Problematic line: \(problemLine)")
                 if column > 0 && column <= problemLine.count {
                     let index = problemLine.index(problemLine.startIndex, offsetBy: column - 1, limitedBy: problemLine.endIndex)
                     if let index = index {
                         let char = problemLine[index]
-                        print("❌ OPML Parser: Character at error: '\(char)' (Unicode: \\u{\(String(char.unicodeScalars.first!.value, radix: 16))})")
+                        logger.debug("Character at error: '\(char)' (Unicode: \\u{\(String(char.unicodeScalars.first!.value, radix: 16), privacy: .public)})")
                     }
                 }
             }
@@ -334,7 +332,7 @@ nonisolated class OPMLParser {
                 NSLocalizedDescriptionKey: errorMessage
             ])
         } else {
-            print("❌ OPML Parser: Parse failed at line \(line), column \(column) with no specific error")
+            logger.error("Parse failed at line \(line), column \(column) with no specific error")
 
             var errorMessage = "Failed to parse OPML file at line \(line), column \(column)."
             errorMessage += "\n\nPlease check that:"
@@ -383,7 +381,7 @@ nonisolated class OPMLParserDelegate: NSObject, XMLParserDelegate {
             elementCount += 1
 
             if elementCount <= 3 {
-                print("🔍 Delegate: Element \(elementCount) - attributes: \(attributeDict)")
+                logger.debug("Element \(self.elementCount) - attributes: \(attributeDict)")
             }
 
             // Case-insensitive attribute lookup helper
@@ -423,14 +421,14 @@ nonisolated class OPMLParserDelegate: NSObject, XMLParserDelegate {
                 isCategoryOutlineStack.append(false)
                 feedCount += 1
                 if feedCount <= 3 {
-                    print("✅ Delegate: Added feed \(feedCount): \(feedTitle) | \(url)")
+                    logger.debug("Added feed \(self.feedCount): \(feedTitle, privacy: .public) | \(url, privacy: .public)")
                 }
             } else if !isFeed, let categoryName = text, !categoryName.trimmingCharacters(in: .whitespaces).isEmpty {
                 categoryStack.append(currentCategory)
                 currentCategory = categoryName.lowercased()
                 isCategoryOutlineStack.append(true)
                 categoryCount += 1
-                print("📁 Delegate: Found category: \(categoryName)")
+                logger.debug("Found category: \(categoryName, privacy: .public)")
             } else {
                 isCategoryOutlineStack.append(false)
                 skippedCount += 1
@@ -443,7 +441,7 @@ nonisolated class OPMLParserDelegate: NSObject, XMLParserDelegate {
                     } else if title == nil || title!.trimmingCharacters(in: .whitespaces).isEmpty {
                         reason = "Missing or empty title"
                     }
-                    print("⏭️  Delegate: Skipped element (reason: \(reason))")
+                    logger.debug("Skipped element (reason: \(reason, privacy: .public))")
                 }
             }
         }
@@ -479,8 +477,7 @@ nonisolated class OPMLParserDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didEndDocument: Void) {
-        print("📊 Delegate: Parsing complete - Processed \(elementCount) outline elements")
-        print("📊 Delegate: Found \(feedCount) feeds, \(categoryCount) categories, skipped \(skippedCount) elements")
+        logger.debug("Parsing complete: \(self.elementCount) outline elements, \(self.feedCount) feeds, \(self.categoryCount) categories, skipped \(self.skippedCount)")
     }
 
     func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {

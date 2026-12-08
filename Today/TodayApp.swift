@@ -86,7 +86,7 @@ struct TodayApp: App {
         do {
             try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
         } catch {
-            print("Failed to set audio session category: \(error)")
+            Perf.logError("Failed to set audio session category: \(error.localizedDescription)")
         }
 
         // Register background tasks (nonisolated - safe to call from init)
@@ -389,7 +389,7 @@ struct TodayApp: App {
         }
         let deadline = defaults.double(forKey: "SyncDeadline")
         if deadline > 0 { policy.deadline = deadline }
-        if policy != .automatic { print("🔁 [Debug] Launch sync policy: \(policy.name), deadline \(policy.deadline.map { "\($0)s" } ?? "none")") }
+        if policy != .automatic { Perf.log("🔁 [Debug] Launch sync policy: \(policy.name), deadline \(policy.deadline.map { "\($0)s" } ?? "none")") }
         #endif
         return policy
     }
@@ -457,7 +457,7 @@ struct TodayApp: App {
         if let articles = try? context.fetch(descriptor) {
             for article in articles { context.delete(article) }
             try? context.save()
-            print("🧹 [Debug] Deleted \(articles.count) articles for cold-launch test")
+            Perf.log("🧹 [Debug] Deleted \(articles.count) articles for cold-launch test")
         }
         // Sync is planned per feed now, so clear each feed's clock and validators too. Without
         // the validators the next fetch is a full 200, not a 304 that would re-add nothing.
@@ -471,7 +471,7 @@ struct TodayApp: App {
             try? context.save()
         }
         UserDefaults.standard.removeObject(forKey: FeedManager.lastGlobalSyncKey)
-        print("🧹 [Debug] Reset sync state — every feed is due on this launch")
+        Perf.log("🧹 [Debug] Reset sync state — every feed is due on this launch")
     }
 
     /// Seed a large store for performance measurement.
@@ -499,7 +499,7 @@ struct TodayApp: App {
         )
         if let existing, !existing.isEmpty {
             let count = (try? context.fetchCount(FetchDescriptor<Article>())) ?? -1
-            print("🌱 [Debug] Store already seeded (\(count) articles) — skipping")
+            Perf.log("🌱 [Debug] Store already seeded (\(count) articles) — skipping")
             return
         }
 
@@ -550,7 +550,7 @@ struct TodayApp: App {
         }
 
         let elapsed = Date().timeIntervalSince(start)
-        print("🌱 [Debug] Seeded \(feedCount) feeds / \(inserted) articles in \(String(format: "%.1f", elapsed))s")
+        Perf.log("🌱 [Debug] Seeded \(feedCount) feeds / \(inserted) articles in \(String(format: "%.1f", elapsed))s")
     }
     #endif
 }

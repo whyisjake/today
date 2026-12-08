@@ -8,6 +8,9 @@
 
 import Foundation
 import Combine
+import os
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "CategoryManager")
 
 @MainActor
 class CategoryManager: ObservableObject {
@@ -32,7 +35,7 @@ class CategoryManager: ObservableObject {
     private func loadCustomCategories() {
         if let stored = UserDefaults.standard.array(forKey: customCategoriesKey) as? [String] {
             customCategories = stored.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            print("📂 CategoryManager: Loaded \(customCategories.count) custom categories")
+            logger.debug("Loaded \(self.customCategories.count) custom categories")
         } else {
             customCategories = []
         }
@@ -41,7 +44,7 @@ class CategoryManager: ObservableObject {
     /// Save custom categories to UserDefaults
     private func saveCustomCategories() {
         UserDefaults.standard.set(customCategories, forKey: customCategoriesKey)
-        print("💾 CategoryManager: Saved \(customCategories.count) custom categories")
+        logger.debug("Saved \(self.customCategories.count) custom categories")
     }
 
     /// Add a new custom category
@@ -50,26 +53,26 @@ class CategoryManager: ObservableObject {
         let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmed.isEmpty else {
-            print("⚠️ CategoryManager: Cannot add empty category")
+            logger.debug("Cannot add empty category")
             return false
         }
 
         // Check if it's a standard category (case-insensitive)
         if Self.allStandardCategories.contains(where: { $0.lowercased() == trimmed.lowercased() }) {
-            print("ℹ️ CategoryManager: '\(trimmed)' is a standard category, not adding to custom")
+            logger.debug("'\(trimmed)' is a standard category, not adding to custom")
             return false
         }
 
         // Check if already exists (case-insensitive)
         if customCategories.contains(where: { $0.lowercased() == trimmed.lowercased() }) {
-            print("ℹ️ CategoryManager: '\(trimmed)' already exists in custom categories")
+            logger.debug("'\(trimmed)' already exists in custom categories")
             return false
         }
 
         customCategories.append(trimmed)
         customCategories.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         saveCustomCategories()
-        print("✅ CategoryManager: Added custom category '\(trimmed)'")
+        logger.info("Added custom category '\(trimmed)'")
         return true
     }
 
@@ -77,7 +80,7 @@ class CategoryManager: ObservableObject {
     func removeCustomCategory(_ category: String) {
         customCategories.removeAll { $0.lowercased() == category.lowercased() }
         saveCustomCategories()
-        print("🗑️ CategoryManager: Removed custom category '\(category)'")
+        logger.info("Removed custom category '\(category)'")
     }
 
     /// Get all categories (standard + custom) for display in pickers, sorted alphabetically
@@ -103,7 +106,7 @@ class CategoryManager: ObservableObject {
         if addedCount > 0 {
             customCategories.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             saveCustomCategories()
-            print("📂 CategoryManager: Synced \(addedCount) custom categories from existing feeds")
+            logger.info("Synced \(addedCount) custom categories from existing feeds")
         }
     }
 }

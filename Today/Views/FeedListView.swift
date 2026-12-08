@@ -7,12 +7,15 @@
 
 import SwiftUI
 import SwiftData
+import os
 
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "FeedList")
 
 // MARK: - Feed Category
 enum FeedCategory: String, CaseIterable {
@@ -1379,7 +1382,7 @@ struct FeedListView: View {
         do {
             try feedManager.deleteFeed(feed)
         } catch {
-            print("Error deleting feed: \(error.localizedDescription)")
+            logger.error("Error deleting feed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -1397,7 +1400,7 @@ struct FeedListView: View {
         do {
             try modelContext.clearAllData()
         } catch {
-            print("Error clearing data: \(error.localizedDescription)")
+            logger.error("Error clearing data: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -1458,23 +1461,23 @@ struct FeedListView: View {
         importError = nil
         importProgress = nil
 
-        print("📥 OPML Import: Starting import process...")
-        print("📥 OPML Import: Input length: \(opmlText.count) characters")
+        logger.info("OPML import: starting, input length \(opmlText.count) characters")
 
         Task {
             do {
-                print("📥 OPML Import: Parsing OPML...")
                 let parser = OPMLParser()
                 let parsedFeeds = try parser.parse(opmlText)
                 let feedsToImport = parsedFeeds.map { (url: $0.url, title: $0.title, category: $0.category) }
                 let totalFeeds = feedsToImport.count
 
-                print("📥 OPML Import: Found \(totalFeeds) feeds to import")
+                logger.info("OPML import: found \(totalFeeds) feeds to import")
 
+                #if DEBUG
                 // Log first few feeds for debugging
                 for (index, (url, title, category)) in feedsToImport.prefix(5).enumerated() {
-                    print("📥 OPML Import: Feed \(index + 1): \(title) | \(url) | \(category)")
+                    logger.debug("OPML import: feed \(index + 1): \(title, privacy: .public) | \(url, privacy: .public) | \(category, privacy: .public)")
                 }
+                #endif
 
                 await MainActor.run {
                     importProgress = "Found \(totalFeeds) feeds to import..."
@@ -1492,39 +1495,30 @@ struct FeedListView: View {
                         importProgress = "Importing \(index + 1) of \(totalFeeds): \(title)"
                     }
 
-                    print("📥 OPML Import: [\(index + 1)/\(totalFeeds)] Processing: \(title)")
+                    logger.debug("OPML import: [\(index + 1)/\(totalFeeds)] processing \(title, privacy: .public)")
 
                     // Check if feed already exists
                     if feeds.contains(where: { $0.url == url }) {
                         skippedCount += 1
-                        print("⏭️  OPML Import: Skipped (duplicate): \(title)")
+                        logger.debug("OPML import: skipped duplicate \(title, privacy: .public)")
                         continue
                     }
 
                     do {
-                        print("📥 OPML Import: Adding feed: \(title)")
                         _ = try await feedManager.addFeed(url: url, category: category)
                         successCount += 1
-                        print("✅ OPML Import: Success: \(title)")
+                        logger.debug("OPML import: added \(title, privacy: .public)")
                     } catch {
                         // Continue even if one feed fails
                         failedCount += 1
                         let errorMsg = error.localizedDescription
                         failedFeeds.append((title, errorMsg))
-                        print("❌ OPML Import: Failed: \(title)")
-                        print("   Error: \(errorMsg)")
+                        logger.error("OPML import: failed \(title, privacy: .public): \(errorMsg, privacy: .public)")
                     }
                 }
 
-                print("📊 OPML Import: Complete - Success: \(successCount), Failed: \(failedCount), Skipped: \(skippedCount)")
-
-                // Log failed feeds for debugging
-                if !failedFeeds.isEmpty {
-                    print("❌ Failed feeds:")
-                    for (title, error) in failedFeeds.prefix(10) {
-                        print("   - \(title): \(error)")
-                    }
-                }
+                // Each failure was logged as it happened, above.
+                logger.info("OPML import: complete - added \(successCount), failed \(failedCount), skipped \(skippedCount)")
 
                 await MainActor.run {
                     showingImportOPML = false
@@ -1571,10 +1565,9 @@ struct FeedListView: View {
 
                     // Always show summary
                     importError = summary
-                    print("📥 OPML Import: Showing summary: \(summary)")
                 }
             } catch {
-                print("❌ OPML Import: Parse error: \(error.localizedDescription)")
+                logger.error("OPML import: parse error: \(error.localizedDescription, privacy: .public)")
                 await MainActor.run {
                     importError = error.localizedDescription
                     isImporting = false
@@ -1841,7 +1834,7 @@ struct EditFeedView: View {
             try modelContext.save()
             dismiss()
         } catch {
-            print("Error saving feed: \(error.localizedDescription)")
+            logger.error("Error saving feed: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

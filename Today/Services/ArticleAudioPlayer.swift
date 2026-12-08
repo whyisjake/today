@@ -7,6 +7,7 @@
 
 import AVFoundation
 import Combine
+import os
 import MediaPlayer
 import SwiftUI
 import SwiftData
@@ -16,6 +17,8 @@ import UIKit
 #elseif os(macOS)
 import AppKit
 #endif
+
+nonisolated private let logger = Logger(subsystem: "com.today.app", category: "ArticleAudioPlayer")
 
 @MainActor
 class ArticleAudioPlayer: NSObject, ObservableObject {
@@ -85,7 +88,7 @@ class ArticleAudioPlayer: NSObject, ObservableObject {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {
-            print("Failed to configure audio session: \(error)")
+            logger.error("Failed to configure audio session: \(error.localizedDescription, privacy: .public)")
         }
         #endif
         // macOS doesn't require explicit audio session configuration
@@ -99,7 +102,7 @@ class ArticleAudioPlayer: NSObject, ObservableObject {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
         } catch {
-            print("Failed to restore audio session: \(error)")
+            logger.error("Failed to restore audio session: \(error.localizedDescription, privacy: .public)")
         }
         #endif
         // macOS doesn't require explicit audio session configuration
