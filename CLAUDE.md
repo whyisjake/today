@@ -179,7 +179,8 @@ migration exists. Verify schema changes against a *pre-existing* store, not just
 ## Feed URLs
 
 `addFeed` stores a canonical form: `http://` upgraded to `https://` (except the domains in
-`FeedURLNormalizer.httpOnlyDomains`), and Reddit URLs rewritten to `.json`.
+`FeedURLNormalizer.httpOnlyDomains`), and Reddit URLs rewritten to `.rss` (Reddit refuses
+unauthenticated `.json`).
 
 **Anything comparing a feed URL against a stored feed must canonicalise both sides through
 `FeedURLNormalizer`.** This logic previously lived only inside `addFeed`, so OPML sync
