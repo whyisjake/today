@@ -98,3 +98,6 @@ coverage-report.json
 coverage-summary.txt
 *.xcresult
 2025-10-30-warmup.txt
+
+## App Store screenshots (scripts/screenshots.sh)
+Screenshots/AppStore/

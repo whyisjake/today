@@ -54,7 +54,11 @@ struct TodayApp: App {
             Article.self,
             OPMLSubscription.self,
         ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+        // Screenshot mode (DEBUG only) stages a demo library in memory and never opens the
+        // real store. See ScreenshotMode.
+        let modelConfiguration = ModelConfiguration(
+            schema: schema, isStoredInMemoryOnly: ScreenshotMode.isActive
+        )
 
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
@@ -68,6 +72,10 @@ struct TodayApp: App {
         let initInterval = Perf.begin(.appInit)
         defer { Perf.end(initInterval) }
         defer { Perf.launchMilestone("app init done") }
+
+        if ScreenshotMode.isActive {
+            ScreenshotMode.seed(sharedModelContainer)
+        }
 
         // Hand the container to the sync manager before anything can trigger a sync. iOS can
         // launch the app straight into the background to run the refresh task, and then no
@@ -126,6 +134,10 @@ struct TodayApp: App {
             ContentView()
                 .tint(accentColor.color)
                 .onAppear {
+                    // Screenshot mode is a still life: no sync, no default feeds, no
+                    // migrations, nothing that changes the demo library between launches.
+                    if ScreenshotMode.isActive { return }
+
                     // Schedule background sync when app launches
                     BackgroundSyncManager.shared.enableBackgroundFetch()
 
@@ -328,9 +340,10 @@ struct TodayApp: App {
         // Set in `init` as well; repeated so an activation never depends on ordering.
         manager.modelContainer = sharedModelContainer
 
-        if Self.isHostingTests {
+        if Self.isHostingTests || ScreenshotMode.isActive {
             // The gate is closed but the call still counts as the first activation, which
             // BackgroundSyncManagerTests waits for before it takes over the shared manager.
+            // Screenshot mode stages a fixed library and must not fetch anything.
             manager.syncIfStale(needsSync: { false })
             return
         }

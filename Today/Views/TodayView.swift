@@ -392,6 +392,13 @@ struct TodayView: View {
                         }
                         .onAppear {
                             Perf.markFirstListShown("today")
+                            // Screenshot mode's article scene: open the first article once.
+                            if let first = filteredArticles.first, ScreenshotMode.shouldOpenFirstArticle() {
+                                navigationState = NavigationState(
+                                    articleID: first.persistentModelID,
+                                    context: filteredArticles.map(\.persistentModelID)
+                                )
+                            }
                         }
                         // A different window is a different list: start it at the top rather
                         // than at the old list's scroll offset. Load Previous keeps the anchor,

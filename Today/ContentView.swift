@@ -72,6 +72,21 @@ struct ContentView: View {
 #if os(iOS)
 struct CompactContentView: View {
     let modelContext: ModelContext
+
+    private enum Tab: Hashable {
+        case today, feeds, ai, settings
+
+        /// Today, except when screenshot mode asks for another tab.
+        static var initial: Tab {
+            switch ScreenshotMode.scene {
+            case .feeds: return .feeds
+            case .ai: return .ai
+            case .today, .article: return .today
+            }
+        }
+    }
+
+    @State private var selectedTab = Tab.initial
     @StateObject private var audioPlayer = ArticleAudioPlayer.shared
     @StateObject private var podcastPlayer = PodcastAudioPlayer.shared
     
@@ -94,26 +109,30 @@ struct CompactContentView: View {
     
     var body: some View {
         ZStack(alignment: .bottom) {
-            TabView {
+            TabView(selection: $selectedTab) {
                 TodayView()
                     .tabItem {
                         Label("Today", systemImage: "newspaper")
                     }
+                    .tag(Tab.today)
 
                 FeedListView(modelContext: modelContext)
                     .tabItem {
                         Label("Feeds", systemImage: "list.bullet")
                     }
+                    .tag(Tab.feeds)
 
                 AIChatView()
                     .tabItem {
                         Label("AI Summary", systemImage: "sparkles")
                     }
+                    .tag(Tab.ai)
 
                 SettingsView()
                     .tabItem {
                         Label("Settings", systemImage: "gear")
                     }
+                    .tag(Tab.settings)
             }
             .padding(.bottom, totalMiniPlayerHeight)
 
@@ -351,7 +370,16 @@ struct SidebarSplitView: View {
 
     @AppStorage("showAltCategory") private var showAltFeeds = false
     @AppStorage("accentColor") private var accentColor: AccentColorOption = .orange
-    @State private var selectedSidebarItem: SidebarItem? = .today
+    @State private var selectedSidebarItem: SidebarItem? = Self.initialSidebarItem
+
+    /// Today, except when screenshot mode asks for another item.
+    private static var initialSidebarItem: SidebarItem {
+        switch ScreenshotMode.scene {
+        case .feeds: return .feeds
+        case .ai: return .aiChat
+        case .today, .article: return .today
+        }
+    }
     @State private var selectedArticle: Article?
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @StateObject private var audioPlayer = ArticleAudioPlayer.shared
@@ -434,6 +462,12 @@ struct SidebarSplitView: View {
         // Nothing is selected at launch. Opening the first article automatically started
         // WebKit's content and GPU processes during launch (about four seconds each in a
         // device log) and marked an article read that the reader had not chosen.
+        // Screenshot mode's article scene: open the first row once it is there.
+        .onChange(of: rows.first?.id, initial: true) { _, _ in
+            if let first = rows.first, ScreenshotMode.shouldOpenFirstArticle() {
+                selectedArticle = first
+            }
+        }
         .onChange(of: stats.window.hasVisibleArticle) { _, hasVisibleArticle in
             if !hasVisibleArticle {
                 // The window emptied underneath the list (a feed was deleted, say, or Alt
