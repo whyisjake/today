@@ -131,9 +131,11 @@ struct TodayApp: App {
 
                     // Add default feeds on first launch (deferred so first frame renders first)
                     let container = sharedModelContainer
-                    Task.detached(priority: .userInitiated) {
-                        try? await Task.sleep(for: .milliseconds(100))
-                        await addDefaultFeedsIfNeeded(container: container)
+                    if !Self.isHostingTests {
+                        Task.detached(priority: .userInitiated) {
+                            try? await Task.sleep(for: .milliseconds(100))
+                            await addDefaultFeedsIfNeeded(container: container)
+                        }
                     }
 
                     // Run database migrations on the main actor at low priority after UI is ready.
@@ -325,6 +327,13 @@ struct TodayApp: App {
         let manager = BackgroundSyncManager.shared
         // Set in `init` as well; repeated so an activation never depends on ordering.
         manager.modelContainer = sharedModelContainer
+
+        if Self.isHostingTests {
+            // The gate is closed but the call still counts as the first activation, which
+            // BackgroundSyncManagerTests waits for before it takes over the shared manager.
+            manager.syncIfStale(needsSync: { false })
+            return
+        }
         let policy = manager.hasHandledFirstActivation ? SyncPolicy.automatic : Self.launchSyncPolicy()
 
         #if DEBUG
@@ -344,6 +353,17 @@ struct TodayApp: App {
 
         manager.syncIfStale(policy: policy)
     }
+
+    /// Whether this process is the host app for a unit-test run.
+    ///
+    /// The test suites run inside the real app, on the simulator's real store. Left alone,
+    /// its launch sync fetched that store's feeds over the network while the tests ran, and on
+    /// success wrote the shared sync date in `UserDefaults.standard` — the key
+    /// BackgroundSyncCancellationTests asserts a cancelled pass never writes. Whether the two
+    /// collided depended on network timing. The host now adds no default feeds and runs no
+    /// sync of its own; the tests drive syncs themselves.
+    nonisolated static let isHostingTests =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
 
     /// The launch pass's policy, with DEBUG overrides for measuring sync repeatedly.
     ///
