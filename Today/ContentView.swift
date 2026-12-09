@@ -598,11 +598,18 @@ struct SidebarSplitView: View {
     @ViewBuilder
     private func detailColumnView(todayRows: [Article]) -> some View {
         if let article = selectedArticle {
-            ArticleDetailColumn(
-                article: article,
-                articles: currentArticlesList(todayRows: todayRows),
-                selectedArticle: readerSelection
-            )
+            // A navigation stack per article. The detail column's own stack belongs to the
+            // split view, so a view the article pushed — "Read in App" opens the in-app
+            // browser that way — stayed on top when another article was selected, and the
+            // reader kept seeing the previous page. Keyed on the article, a new selection
+            // gets a fresh stack and the pushed browser goes with the old one.
+            NavigationStack {
+                ArticleDetailColumn(
+                    article: article,
+                    articles: currentArticlesList(todayRows: todayRows),
+                    selectedArticle: readerSelection
+                )
+            }
             .id(article.id)
         } else {
             ContentUnavailableView(
