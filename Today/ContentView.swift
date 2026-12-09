@@ -564,11 +564,16 @@ struct SidebarSplitView: View {
     @ViewBuilder
     private func detailColumnView(todayRows: [Article]) -> some View {
         if let article = selectedArticle {
-            ArticleDetailColumn(
-                article: article,
-                articles: currentArticlesList(todayRows: todayRows),
-                selectedArticle: readerSelection
-            )
+            // A stack of its own, rebuilt per article. Without it, whatever the article
+            // pushed (the in-app browser, Reddit comments) lives in the split view's detail
+            // stack and stays on top when another article is picked, still showing the old one.
+            NavigationStack {
+                ArticleDetailColumn(
+                    article: article,
+                    articles: currentArticlesList(todayRows: todayRows),
+                    selectedArticle: readerSelection
+                )
+            }
             .id(article.id)
         } else {
             ContentUnavailableView(
