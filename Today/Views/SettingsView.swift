@@ -116,6 +116,16 @@ struct SettingsView: View {
     @AppStorage("shortArticleBehavior") private var shortArticleBehavior: ShortArticleBehavior = .openInAppBrowser
     @Environment(\.openURL) private var openURL
 
+    /// In the iPad split view, Settings sits in the middle column. A NavigationLink there sent
+    /// its page (the voice picker, say) to the detail column, where it stayed on top of the
+    /// article even after another article was picked. There the pages open as sheets instead.
+    let presentsPagesAsSheets: Bool
+    @State private var sheetPage: SettingsPage?
+
+    init(presentsPagesAsSheets: Bool = false) {
+        self.presentsPagesAsSheets = presentsPagesAsSheets
+    }
+
     // Get app version dynamically
     private var appVersion: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -193,16 +203,7 @@ struct SettingsView: View {
             }
 
             Section {
-                NavigationLink {
-                    ShortArticleBehaviorPickerView(selectedBehavior: $shortArticleBehavior)
-                } label: {
-                    HStack {
-                        Text("Short Article Behavior")
-                        Spacer()
-                        Text(shortArticleBehavior.localizedName)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                pageRow(.shortArticleBehavior, title: "Short Article Behavior", value: shortArticleBehavior.localizedName)
             } header: {
                 Text("Reading")
             } footer: {
@@ -211,16 +212,7 @@ struct SettingsView: View {
             }
 
             Section("Audio") {
-                NavigationLink {
-                    VoicePickerView(selectedVoiceIdentifier: $selectedVoiceIdentifier)
-                } label: {
-                    HStack {
-                        Text("Text-to-Speech Voice")
-                        Spacer()
-                        Text(selectedVoiceName)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                pageRow(.voice, title: "Text-to-Speech Voice", value: selectedVoiceName)
             }
 
             Section("About") {
@@ -309,6 +301,61 @@ struct SettingsView: View {
             }
             .foregroundStyle(accentColor.color)
             #endif
+        }
+        .sheet(item: $sheetPage) { page in
+            NavigationStack {
+                pageView(page)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") {
+                                sheetPage = nil
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    /// A row that opens one of the settings pages: pushed in the iPhone tab layout, a sheet in
+    /// the iPad split view (see `presentsPagesAsSheets`).
+    @ViewBuilder
+    private func pageRow(_ page: SettingsPage, title: LocalizedStringKey, value: String) -> some View {
+        if presentsPagesAsSheets {
+            Button {
+                sheetPage = page
+            } label: {
+                HStack {
+                    Text(title)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(value)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        } else {
+            NavigationLink {
+                pageView(page)
+            } label: {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    Text(value)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pageView(_ page: SettingsPage) -> some View {
+        switch page {
+        case .shortArticleBehavior:
+            ShortArticleBehaviorPickerView(selectedBehavior: $shortArticleBehavior)
+        case .voice:
+            VoicePickerView(selectedVoiceIdentifier: $selectedVoiceIdentifier)
         }
     }
     #endif
@@ -527,6 +574,14 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
     }
     #endif
+}
+
+/// The pages that the iOS settings rows open.
+private enum SettingsPage: String, Identifiable {
+    case shortArticleBehavior
+    case voice
+
+    var id: String { rawValue }
 }
 
 // MARK: - Voice Picker View

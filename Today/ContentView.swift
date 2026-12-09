@@ -614,7 +614,7 @@ struct SidebarSplitView: View {
             case .aiChat:
                 AIChatView()
             case .settings:
-                SettingsView()
+                SettingsView(presentsPagesAsSheets: true)
             }
         } else {
             todayColumn(todayRows)
