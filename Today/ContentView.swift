@@ -431,6 +431,10 @@ struct SidebarSplitView: View {
         .onAppear {
             logger.info("🚀 SidebarContentView appeared with \(self.feeds.count) feeds, \(self.windowArticles.count) articles in window")
         }
+        .modifier(AltVisibilityGuard(
+            hasAltFeeds: feeds.contains { $0.category.lowercased() == "alt" },
+            showAltFeeds: $showAltFeeds
+        ))
         // Nothing is selected at launch. Opening the first article automatically started
         // WebKit's content and GPU processes during launch (about four seconds each in a
         // device log) and marked an article read that the reader had not chosen.
