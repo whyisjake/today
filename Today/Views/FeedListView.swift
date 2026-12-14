@@ -228,8 +228,13 @@ struct FeedListView: View {
         }
     }
 
-    @ViewBuilder
     private var feedListContent: some View {
+        feedList
+            .modifier(AltVisibilityGuard(hasAltFeeds: hasAltFeeds, showAltFeeds: $showAltFeeds))
+    }
+
+    @ViewBuilder
+    private var feedList: some View {
         List {
             // OPML Subscriptions section
             if !opmlSubscriptions.isEmpty {
@@ -297,8 +302,9 @@ struct FeedListView: View {
                 }
             }
 
-            // Show toggle button at bottom if Alt feeds exist
-            if hasAltFeeds {
+            // Show the toggle while Alt feeds exist, and always while Alt is on: hiding it
+            // then would leave no way back to the other feeds.
+            if hasAltFeeds || showAltFeeds {
                 Button {
                     toggleAltFeeds()
                 } label: {
@@ -2423,3 +2429,26 @@ struct FeedNewsletterView: View {
 }
 
 
+
+/// Turns Alt off once no Alt feed is left.
+///
+/// Alt mode shows only Alt feeds and their categories, and its toggle appears only while an
+/// Alt feed exists. Deleting the last one used to leave the setting on: the sidebar listed no
+/// categories, every list was empty and the toggle was gone, so there was no way back.
+/// Checked on appear too, for anyone already stuck there.
+struct AltVisibilityGuard: ViewModifier {
+    let hasAltFeeds: Bool
+    @Binding var showAltFeeds: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: resetIfEmpty)
+            .onChange(of: hasAltFeeds) { _, _ in resetIfEmpty() }
+    }
+
+    private func resetIfEmpty() {
+        if showAltFeeds && !hasAltFeeds {
+            showAltFeeds = false
+        }
+    }
+}
